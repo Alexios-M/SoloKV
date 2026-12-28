@@ -629,11 +629,37 @@ def _cmd_serve(args: argparse.Namespace) -> None:
                         flush=True,
                     )
                 elif 18.5 < vram_gb <= 24.6:
-                    print(
-                        f"[SoloKV Tip] Detected ~{vram_gb:.0f} GB GPU: if desktop display usage reduces free VRAM, "
-                        f"add `--gpu-util 0.94 --cpu-offload-gb 2`.",
-                        flush=True,
-                    )
+                    if abs(gpu_util - 0.88) < 1e-4:
+                        gpu_util = 0.94
+                    if int(args.max_len) > 163840:
+                        cpu_offload = 2.5
+                        print(
+                            f"[SoloKV Auto-Fit] Detected ~{vram_gb:.1f} GB GPU with {args.max_len:,}-token max context: "
+                            f"enabling `--gpu-util {gpu_util} --cpu-offload-gb {cpu_offload}` for smooth 256K startup "
+                            f"(for 100% pure-VRAM 256K on headless 24 GB, pass `--cpu-offload-gb 0 --tier 40x --gpu-util 0.95`).",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[SoloKV Auto-Fit] Detected ~{vram_gb:.1f} GB GPU: setting `--gpu-util {gpu_util}` "
+                            f"(if desktop display usage reduces free VRAM, add `--cpu-offload-gb 2`).",
+                            flush=True,
+                        )
+            elif raw_offload == 0.0 and is_35b_class and (18.5 < vram_gb <= 24.6):
+                if abs(gpu_util - 0.88) < 1e-4:
+                    gpu_util = 0.95
+                if str(getattr(args, "tier", "auto")).lower() == "auto" and int(args.max_len) > 170000 and tier == "int4":
+                    ext_fp = _auto_resolve_cache_file(resolved_model, model_arg, "extreme", args.cache)
+                    if ext_fp is not None and ext_fp.exists():
+                        tier = "extreme"
+                        cache_fp = ext_fp
+                        env["SOLOKV_VLLM_SAFETENSORS"] = str(cache_fp.resolve())
+                        env["SOLOKV_VLLM_TIER"] = tier
+                        print(
+                            f"[SoloKV Auto-Fit] ~{vram_gb:.1f} GB pure-VRAM (`--cpu-offload-gb 0`) at {args.max_len:,} context: "
+                            f"auto-selecting 40x tier (`solokv_extreme`) and `--gpu-util {gpu_util}`.",
+                            flush=True,
+                        )
 
         gen_cfg_dict = resolve_default_generation_config(
             resolved_model,

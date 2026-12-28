@@ -21,7 +21,7 @@ PRESET_CATALOG: list[dict[str, Any]] = [
         "ms_repo": "MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4",
         "cache_repo_hf": "solokv/Qwen4-35B-A3B-SoloKV-Caches",
         "cache_repo_ms": "MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches",
-        "upstream_base": "unsloth/Qwen4-35B-A3B-unsloth-bnb-4bit",
+        "upstream_base": "Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16",
         "merged_layers": "10 Layers -> 1 Shared KV Cache (20x KV)",
         "tiers": ["int4", "fp8", "bf16", "extreme"],
         "recommended_tier": "int4",
