@@ -1,4 +1,4 @@
-"""SoloKV — Cross-Layer Shared KV Cache Toolkit & Runtime for LLMs."""
+"""SoloKV — Official Cross-Layer Shared KV Caching Library and Inference Runtime."""
 
 from .backbone import SoloKVBackbone
 from .calibrate import calibrate_solokv_codec

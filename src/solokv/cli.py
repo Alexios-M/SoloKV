@@ -1,9 +1,9 @@
 """Command-Line Entrypoint (`solokv`) — Zero-Friction Serving, Interactive Chat & Conversion CLI.
 
 Daily Commands:
-  - `solokv serve <model>`        : Start OpenAI + Anthropic server (auto-selects `vLLM`, auto-matches `10x/20x` tier & cache pack)
-  - `solokv chat [model]`         : Stream chat in terminal (auto-connects to running local server at 0 extra VRAM, or loads locally)
-  - `solokv pull <repo_or_alias>` : Download from Hugging Face or ModelScope (auto-detects Hub & maps `solokv/` <-> `MyagentGPT/`)
+  - `solokv serve <model>`        : Start OpenAI + Anthropic server with automatic vLLM & shared-KV tier matching
+  - `solokv chat [model]`         : Stream chat in terminal at 0 extra VRAM against a running server, or load locally
+  - `solokv pull <repo_or_alias>` : Download from Hugging Face or ModelScope with automatic Hub routing
 
 Client & Monitoring:
   - `solokv connect`              : Print ready-to-copy configs for Claude Code, Cherry Studio, Open WebUI, Cursor & Python
@@ -11,7 +11,7 @@ Client & Monitoring:
   - `solokv status` / `stop`      : Inspect or gracefully stop a running local SoloKV / vLLM server
 
 Conversion & Evaluation:
-  - `solokv fit <model>`          : Extract & calibrate `5x / 10x / 20x / 40x` `.safetensors` shared-KV packs for new checkpoints
+  - `solokv fit <model>`          : Extract & calibrate 5x / 10x / 20x / 40x .safetensors shared-KV weights for new checkpoints
   - `solokv bench <model>`        : Run autoregressive PPL, stepwise KLD, Top-1 / Top-5 agreement, and passkey verification
 """
 from __future__ import annotations
@@ -1194,7 +1194,7 @@ def main(argv: list[str] | None = None) -> None:
     p_run.add_argument("--no-thinking", action="store_true", help="Disable reasoning <think> blocks in local engine mode")
     p_run.set_defaults(func=_cmd_run)
 
-    p_pull = sub.add_parser("pull", help="[Core] Download model or cache pack (auto-detects Hugging Face vs ModelScope)")
+    p_pull = sub.add_parser("pull", help="[Core] Download model or calibrated shared-KV weights from Hugging Face or ModelScope")
     p_pull.add_argument("repo", help="Repo ID or short alias (`caches`, `fp8`, `int4`, `bf16`, `solokv/...`, `MyagentGPT/...`)")
     p_pull.add_argument("--hub", default="auto", choices=["auto", "huggingface", "modelscope"], help="Hub source (`auto` detects from org prefix or `SOLOKV_HUB`)")
     p_pull.add_argument("--dir", default=None, help="Target local folder (defaults to ~/.solokv/models/<name>)")
@@ -1229,7 +1229,7 @@ def main(argv: list[str] | None = None) -> None:
     p_un.set_defaults(func=_cmd_unload)
 
     # --- Group 3: Offline Conversion & Evaluation ---
-    p_fit = sub.add_parser("fit", help="[Toolkit] Extract & calibrate 5x/10x/20x/40x shared-KV packs for custom models")
+    p_fit = sub.add_parser("fit", help="[Toolkit] Extract & calibrate 5x/10x/20x/40x shared-KV subspace weights for custom models")
     p_fit.add_argument("model", nargs="?", default=None, help="Frozen model path or repo ID")
     p_fit.add_argument("-m", "--model", dest="model_opt", default=None, help="Optional flag alias for positional <model>")
     p_fit.add_argument("-o", "--output", default="./solokv_caches", help="Output directory for .safetensors tiers")

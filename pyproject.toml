@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "solokv"
 version = "0.2.0"
-description = "SoloKV: Cross-layer shared KV caching for modern LLMs — offline .safetensors conversion, standalone PyTorch/Triton runtime, and vLLM paged backend."
+description = "Official cross-layer shared KV caching library and inference runtime for pretrained language models."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"

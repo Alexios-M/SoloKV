@@ -1,84 +1,84 @@
-# SoloKV Benchmark & Fidelity Reference · `Qwen4-35B-A3B`
+# SoloKV Benchmark & Fidelity Reference · Qwen4-35B-A3B
 
-This document details the throughput, single-GPU capacity, long-context retrieval, and autoregressive distribution fidelity measurements for **SoloKV** on `Qwen4-35B-A3B`, evaluated with frozen base weights across `vLLM 0.36.0` and step-by-step `S=1` teacher-student verification.
+This document details the throughput, single-GPU capacity, long-context retrieval, and autoregressive distribution fidelity measurements for **SoloKV** on Qwen4-35B-A3B, evaluated with frozen base weights across vLLM 0.36.0 and step-by-step S=1 teacher-student verification.
 
-For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***, `DOI: 10.5281/zenodo.PENDING`.
+For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***, [DOI: 10.5281/zenodo.PENDING](https://doi.org/10.5281/zenodo.PENDING).
 
 ---
 
-## 1. `vLLM 0.36.0` Decode Throughput · `Qwen/Qwen4-35B-A3B-FP8`
+## 1. vLLM 0.36.0 Decode Throughput · Qwen/Qwen4-35B-A3B-FP8
 
-Measured on a single NVIDIA RTX PRO 6000 Blackwell `96 GB` GPU running `vLLM 0.36.0` from local NVMe storage with identical frozen `Qwen/Qwen4-35B-A3B-FP8` weights across all runs.
+Measured on a single NVIDIA RTX PRO 6000 Blackwell 96 GB GPU running vLLM 0.36.0 from local NVMe storage with identical frozen Qwen/Qwen4-35B-A3B-FP8 weights across all runs.
 
-### 1.1 Native Multi-Token Prediction · `MTP`, `num_speculative_tokens=2`
+### 1.1 Native Multi-Token Prediction · MTP, 2 Speculative Tokens
 
-| Configuration | `B=1` | `B=4` | `B=8` |
+| Configuration | B=1 | B=4 | B=8 |
 | :--- | :---: | :---: | :---: |
-| Official 10-Layer KV · `1×` | `276.9 tok/s` | `762.1 tok/s` | `1,175.2 tok/s` |
-| `SoloKV-FP8` · `10×` | `223.6 tok/s` | `617.1 tok/s` | `1,027.5 tok/s` |
-| `SoloKV-INT4` · `20×` | `212.8 tok/s` | `568.9 tok/s` | `1,005.6 tok/s` |
+| Official 10-Layer KV · 1× | 276.9 tok/s | 762.1 tok/s | 1,175.2 tok/s |
+| **SoloKV-FP8** · 10× | 223.6 tok/s | 617.1 tok/s | 1,027.5 tok/s |
+| **SoloKV-INT4** · 20× | 212.8 tok/s | 568.9 tok/s | 1,005.6 tok/s |
 
-### 1.2 Standard Paged Decode · `MTP` Disabled
+### 1.2 Standard Paged Decode · MTP Disabled
 
-| Configuration | `B=1` | `B=16` | `B=32` | `B=64` |
+| Configuration | B=1 | B=16 | B=32 | B=64 |
 | :--- | :---: | :---: | :---: | :---: |
-| Official 10-Layer KV · `1×` | `159.7 tok/s` | `952.3 tok/s` | `1,427.1 tok/s` | `2,099.7 tok/s` |
-| `SoloKV-FP8` · `10×` | `122.5 tok/s` | `839.2 tok/s` | `1,474.8 tok/s` | `1,954.0 tok/s` |
-| `SoloKV-INT4` · `20×` | `120.6 tok/s` | `828.9 tok/s` | `1,474.2 tok/s` | `1,937.4 tok/s` |
+| Official 10-Layer KV · 1× | 159.7 tok/s | 952.3 tok/s | 1,427.1 tok/s | 2,099.7 tok/s |
+| **SoloKV-FP8** · 10× | 122.5 tok/s | 839.2 tok/s | 1,474.8 tok/s | 1,954.0 tok/s |
+| **SoloKV-INT4** · 20× | 120.6 tok/s | 828.9 tok/s | 1,474.2 tok/s | 1,937.4 tok/s |
 
 ### 1.3 Dual-Path Prefill Throughput & Automatic Prefix Caching Parity
 
-SoloKV's dual-path execution dispatches prefill chunks (`q_len >= 32`) through a zero-extra-VRAM online-softmax Flash-QSA kernel in native `HD=256` space while keeping `S=1` decode in matrix-absorbed `D_ABS` space, nearly doubling `64K–256K` prefill throughput (`12.2K -> 23.4K tok/s` at `256K`) and aligning hybrid prefix-cache block granularity (`<= 1,088` tokens) with native `1×`:
+SoloKV dispatches prefill chunks of 32 or more query tokens through a zero-extra-VRAM online-softmax Flash-QSA kernel in native 256-dim head space while keeping single-token decode in matrix-absorbed latent space, nearly doubling 64K–256K prefill throughput from 12.2K to 23.4K tok/s at 256K and aligning hybrid prefix-cache block granularity with native 1×:
 
-| Shared Prefix / Prompt Scale | Official · `1×` Hit Rate & Speedup | `SoloKV-FP8` · `10×` (`MTP`) Hit Rate & Speedup | `SoloKV-INT4` · `20×` Hit Rate & Speedup |
-| :--- | :---: | :---: | :---: |
-| **`1.5K`** (`1,282` tok) | `84.87%` · `2.2×` TTFT (`73 -> 34 ms`) | `79.88%` (`blk=1,024`) · `100%` recall | **`84.87%`** (`blk=1,088`) · `100%` recall |
-| **`4K`** (`3,549` tok) | `91.97%` · `3.5×` TTFT (`143 -> 40 ms`) | `86.56%` · **`2.6×` TTFT** (`142 -> 53 ms`) | **`91.97%`** · **`3.1×` TTFT** (`147 -> 47 ms`) |
-| **`16K`** (`14,395` tok) | `98.26%` · `9.7×` TTFT (`518 -> 52 ms`) | **`99.59%`** · **`8.4×` TTFT** (`479 -> 57 ms`) | **`98.26%`** · **`7.8×` TTFT** (`487 -> 62 ms`) |
-| **`64K`** (`57,760` tok) | `99.83%` · `20.9×` TTFT (`2,184 -> 103 ms`) | **`99.72%`** · **`15.3×` TTFT** (`2,120 -> 139 ms`) | **`99.83%`** · **`16.5×` TTFT** (`2,053 -> 125 ms`) |
-| **`256K` Cold Prefill Speed** | `25,634 tok/s` (`9.49 s` TTFT) | **`23,368 tok/s` (`10.41 s` TTFT)** | **`23,232 tok/s` (`10.47 s` TTFT)** |
-
----
-
-## 2. `8K–256K` Multi-Distractor NIAH Retrieval · `25`-Cell Matrix
-
-Evaluated with `enable_prefix_caching=False` across `8,192`, `32,768`, `65,536`, `131,072`, and `262,144` tokens at 5 insertion depths (`0.1`, `0.3`, `0.5`, `0.7`, `0.9`), embedding 6-digit passkeys amidst multiple distracting audit records:
-
-| Context Length | Depths Tested | Official · `1×` | `SoloKV-FP8` · `10×` | `SoloKV-INT4` · `20×` |
-| :---: | :---: | :---: | :---: | :---: |
-| `8K` | `0.1, 0.3, 0.5, 0.7, 0.9` | `5 / 5` | `5 / 5` | `5 / 5` |
-| `32K` | `0.1, 0.3, 0.5, 0.7, 0.9` | `5 / 5` | `5 / 5` | `5 / 5` |
-| `64K` | `0.1, 0.3, 0.5, 0.7, 0.9` | `5 / 5` | `5 / 5` | `5 / 5` |
-| `128K` | `0.1, 0.3, 0.5, 0.7, 0.9` | `5 / 5` | `5 / 5` | `5 / 5` |
-| `256K` | `0.1, 0.3, 0.5, 0.7, 0.9` | `5 / 5` | `5 / 5` | `5 / 5` |
-| **Overall** | **`25` cells** | **`25 / 25 · 100%`** | **`25 / 25 · 100%`** | **`25 / 25 · 100%`** |
-| **Max KV Pool on 96 GB GPU** | — | `2,059,449 tok` | **`12,844,403 tok`** | **`18,434,551 tok`** |
+| Shared Prefix Scale | Prompt Tokens | Official · 1× Hit Rate & Speedup | SoloKV-FP8 · 10× Hit Rate & Speedup | SoloKV-INT4 · 20× Hit Rate & Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **1.5K** | 1,282 | 84.87% · 2.2× TTFT · 73 → 34 ms | 79.88% · 100% recall | **84.87%** · 100% recall |
+| **4K** | 3,549 | 91.97% · 3.5× TTFT · 143 → 40 ms | 86.56% · **2.6× TTFT** · 142 → 53 ms | **91.97%** · **3.1× TTFT** · 147 → 47 ms |
+| **16K** | 14,395 | 98.26% · 9.7× TTFT · 518 → 52 ms | **99.59%** · **8.4× TTFT** · 479 → 57 ms | **98.26%** · **7.8× TTFT** · 487 → 62 ms |
+| **64K** | 57,760 | 99.83% · 20.9× TTFT · 2,184 → 103 ms | **99.72%** · **15.3× TTFT** · 2,120 → 139 ms | **99.83%** · **16.5× TTFT** · 2,053 → 125 ms |
+| **256K Cold Prefill** | 262,144 | 25,634 tok/s · 9.49 s TTFT | **23,368 tok/s · 10.41 s TTFT** | **23,232 tok/s · 10.47 s TTFT** |
 
 ---
 
-## 3. Consumer `24.0 GiB` & `32.0 GiB` Hard-Capped GPU Capacity
+## 2. 8K–256K Multi-Distractor NIAH Retrieval · 25-Cell Matrix
 
-Evaluated under strict GPU memory ceilings using 4-bit `AWQ-W4A16` weights (`Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16`, compatible across NVIDIA Ampere `sm_80+`, Ada, Hopper, and Blackwell GPUs; SoloKV's bit-exact IEEE-754 RNE software FP8 automatically activates on `sm_80..86` such as `RTX 3090 / A100`):
+Evaluated with prefix caching disabled across 8,192, 32,768, 65,536, 131,072, and 262,144 tokens at five insertion depths — 0.1, 0.3, 0.5, 0.7, and 0.9 — embedding 6-digit passkeys amidst multiple distracting audit records:
 
-| Hard VRAM Cap | KV Configuration | Max Resident KV Tokens | `256K` Capacity Multiple | Verified Concurrent Resident Workload |
-| :---: | :--- | :---: | :---: | :--- |
-| `32.0 GiB` | Standard 10-Layer KV · `1×` | `418,565` | `1.60×` | `1 × 256K` stream inside `31.97 GiB` |
-| `32.0 GiB` | `SoloKV-INT4` · `20×` | **`3,805,533`** | **`14.52×`** | **`14 × 256K` (`8,195.8 tok/s` prefill) · `8 × 48K` multi-session prefix cache at `99.34%` hit (`5.62s -> 0.22s`)** |
-| `32.0 GiB` | `SoloKV-Extreme` · `40×` | **`5,707,937`** | **`21.77×`** | **`16 × 256K` (`3.93M` tok) simultaneously · `8,673.4 tok/s` prefill** |
-| `24.0 GiB` | Standard 10-Layer KV · `1×` | `40,256` | `0.15×` | Fails to allocate `64K–256K` context |
-| `24.0 GiB` | `SoloKV-INT4` · `20×` | **`166,531`** | **`0.64×`** | Sustains `128K–164K` single-stream context (`1/1` verified at `7,013.1 tok/s` prefill) |
-| `24.0 GiB` | `SoloKV-Extreme` · `40×` | **`398,022`** | **`1.52×`** | Sustains `256K+` single-stream context (`1/1` verified at `6,583.4 tok/s` prefill) |
+| Context Length | Depths Tested | Official · 1× | SoloKV-FP8 · 10× | SoloKV-INT4 · 20× |
+| :--- | :---: | :---: | :---: | :---: |
+| 8K | 0.1, 0.3, 0.5, 0.7, 0.9 | 5 / 5 | 5 / 5 | 5 / 5 |
+| 32K | 0.1, 0.3, 0.5, 0.7, 0.9 | 5 / 5 | 5 / 5 | 5 / 5 |
+| 64K | 0.1, 0.3, 0.5, 0.7, 0.9 | 5 / 5 | 5 / 5 | 5 / 5 |
+| 128K | 0.1, 0.3, 0.5, 0.7, 0.9 | 5 / 5 | 5 / 5 | 5 / 5 |
+| 256K | 0.1, 0.3, 0.5, 0.7, 0.9 | 5 / 5 | 5 / 5 | 5 / 5 |
+| **Overall** | **25 cells** | **25 / 25 · 100%** | **25 / 25 · 100%** | **25 / 25 · 100%** |
+| **Max KV Pool on 96 GB GPU** | — | 2,059,449 tok | **12,844,403 tok** | **18,434,551 tok** |
 
 ---
 
-## 4. Autoregressive `S=1` Teacher-Student Fidelity & Storage Layout
+## 3. Consumer 24.0 GiB & 32.0 GiB Hard-Capped GPU Capacity
 
-Measured over `1,024` step-by-step `S=1` decode tokens conditioned on a `1,024`-token prefix against the unmodified `Qwen/Qwen4-35B-A3B-FP8` teacher. Nominal `5× / 10× / 20× / 40×` tiers correspond to `16-bit / 8-bit / 4-bit / half-width 4-bit` shared KV representations; exact per-token byte counts include group-64 scales and higher-precision rotary channels:
+Evaluated under strict GPU memory ceilings using 4-bit AWQ-W4A16 weights from Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16, compatible across NVIDIA Ampere, Ada, Hopper, and Blackwell GPUs, with SoloKV's bit-exact IEEE-754 RNE software FP8 automatically activating on Ampere cards such as RTX 3090 and A100:
 
-| Tier | Tier Class | Raw Bytes / Token | 16B-Aligned `vLLM` Row | Autoregressive PPL | Mean Stepwise KLD | Top-1 Agreement | Top-5 Overlap |
+| Hard VRAM Cap | KV Configuration | Max Resident KV Tokens | 256K Capacity Multiple | Verified Concurrent Resident Workload |
+| :--- | :--- | :---: | :---: | :--- |
+| 32.0 GiB | Standard 10-Layer KV · 1× | 418,565 | 1.60× | 1 × 256K stream inside 31.97 GiB |
+| 32.0 GiB | **SoloKV-INT4** · 20× | **3,805,533** | **14.52×** | **14 × 256K at 8,195.8 tok/s prefill · 8 × 48K multi-session prefix cache at 99.34% hit, 5.62 s → 0.22 s** |
+| 32.0 GiB | **SoloKV-Extreme** · 40× | **5,707,937** | **21.77×** | **16 × 256K totaling 3.93M tokens simultaneously · 8,673.4 tok/s prefill** |
+| 24.0 GiB | Standard 10-Layer KV · 1× | 40,256 | 0.15× | Fails to allocate 64K–256K context |
+| 24.0 GiB | **SoloKV-INT4** · 20× | **166,531** | **0.64×** | Sustains 128K–164K single-stream context · 7,013.1 tok/s prefill |
+| 24.0 GiB | **SoloKV-Extreme** · 40× | **398,022** | **1.52×** | Sustains 256K+ single-stream context · 6,583.4 tok/s prefill |
+
+---
+
+## 4. Autoregressive S=1 Teacher-Student Fidelity & Storage Layout
+
+Measured over 1,024 step-by-step S=1 decode tokens conditioned on a 1,024-token prefix against the unmodified Qwen/Qwen4-35B-A3B-FP8 teacher. Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and half-width 4-bit shared KV representations; exact per-token byte counts include group-64 scales and higher-precision rotary channels:
+
+| Tier | Tier Class | Raw Bytes / Token | 16B-Aligned vLLM Row | Autoregressive PPL | Mean Stepwise KLD | Top-1 Agreement | Top-5 Overlap |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Standard 10-Layer KV | `1×` | `20,480` | `20,480` | `3.0807` | — | — | — |
-| `SoloKV-BF16` | `5×` | `4,096` | `4,096` | `3.0573` | `0.0247` | `93.55%` | `99.32%` |
-| `SoloKV-FP8` | `10×` | `2,242` | `2,256` | `3.0202` | `0.0273` | `93.16%` | `99.22%` |
-| `SoloKV-INT4` | `20×` | `1,180` | `1,200` | `3.0548` | `0.0292` | `92.97%` | `99.51%` |
-| `SoloKV-Extreme` | `40×` | `576` | `592` | `3.0845` | `0.0369` | `91.89%` | `98.93%` |
+| Standard 10-Layer KV | 1× | 20,480 | 20,480 | 3.0807 | — | — | — |
+| **SoloKV-BF16** | 5× | 4,096 | 4,096 | 3.0573 | 0.0247 | 93.55% | 99.32% |
+| **SoloKV-FP8** | 10× | 2,242 | 2,256 | 3.0202 | 0.0273 | 93.16% | 99.22% |
+| **SoloKV-INT4** | 20× | 1,180 | 1,200 | 3.0548 | 0.0292 | 92.97% | 99.51% |
+| **SoloKV-Extreme** | 40× | 576 | 592 | 3.0845 | 0.0369 | 91.89% | 98.93% |
