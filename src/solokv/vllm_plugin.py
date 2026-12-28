@@ -1441,7 +1441,8 @@ def enable_solokv_vllm(
 
     print(
         f"[SoloKV-vLLM] Enabled Shared Paged KV ({tier.upper()}): "
-        f"10 layers -> 1 shared KV cache | aligned_row={layout.row_bytes} B/tok (vs 20,480 B/tok 10-layer BF16)",
+        f"{codec.L_fa} layers -> 1 shared KV cache | aligned_row={layout.row_bytes} B/tok "
+        f"(vs {codec.baseline_bytes_per_token():,} B/tok {codec.L_fa}-layer BF16)",
         flush=True,
     )
     return layout

@@ -918,7 +918,38 @@ def run_all_tests() -> None:
             flush=True,
         )
 
-    print("\n[ALL 7/7 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
+    print("[TEST 8/8] Verifying Architecture Routing Guard, Docker Bind Default & FP16 Triton Eligibility...", flush=True)
+    import json
+    from solokv.cli import _default_bind_host, _is_vllm_paged_supported_model, _select_serve_backend
+    from solokv.kernels import HAS_TRITON, can_use_triton_decode
+
+    assert _is_vllm_paged_supported_model("Qwen/Qwen4-35B-A3B-FP8") is True
+    assert _is_vllm_paged_supported_model("solokv/Qwen4-35B-A3B-SoloKV-INT4") is True
+    assert _is_vllm_paged_supported_model("meta-llama/Llama-3.1-8B-Instruct") is False
+    assert _select_serve_backend("auto", "meta-llama/Llama-3.1-8B-Instruct") == "native"
+    with tempfile.TemporaryDirectory(prefix="solokv_llama_guard_") as ldir:
+        (Path(ldir) / "config.json").write_text(
+            json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}), encoding="utf-8"
+        )
+        assert _is_vllm_paged_supported_model(ldir, "qwen4-misleading-alias") is False
+        assert _select_serve_backend("auto", ldir) == "native"
+
+    old_docker_env = os.environ.get("SOLOKV_IN_DOCKER")
+    try:
+        os.environ["SOLOKV_IN_DOCKER"] = "1"
+        assert _default_bind_host() == "0.0.0.0"
+        os.environ.pop("SOLOKV_IN_DOCKER", None)
+        if not Path("/.dockerenv").exists():
+            assert _default_bind_host() == "127.0.0.1"
+    finally:
+        if old_docker_env is not None:
+            os.environ["SOLOKV_IN_DOCKER"] = old_docker_env
+
+    assert can_use_triton_decode(True, torch.float16, 256, 768, 64) is bool(HAS_TRITON)
+    assert can_use_triton_decode(True, torch.bfloat16, 256, 768, 64) is bool(HAS_TRITON)
+    print("  -> Non-Qwen4 auto-routing to native SoloKVEngine, Docker 0.0.0.0 default, and FP16 Triton eligibility ALL PASSED.", flush=True)
+
+    print("\n[ALL 8/8 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
 
 
 if __name__ == "__main__":

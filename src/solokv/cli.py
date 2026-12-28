@@ -276,6 +276,45 @@ def resolve_default_generation_config(
     return cfg
 
 
+def _default_bind_host() -> str:
+    if os.environ.get("SOLOKV_IN_DOCKER") == "1" or Path("/.dockerenv").exists():
+        return "0.0.0.0"
+    return "127.0.0.1"
+
+
+def _is_vllm_paged_supported_model(resolved_model: str, raw_model: str | None = None) -> bool:
+    """Returns True ONLY for Qwen4 QSA architectures supported by `solokv.vllm_plugin`."""
+    candidates: list[Path] = []
+    for ref in (resolved_model, raw_model or ""):
+        if not ref:
+            continue
+        p = Path(ref).expanduser()
+        candidates.append(p / "config.json")
+        if not p.exists():
+            from .hub_manager import DEFAULT_MODELS_DIR
+
+            tail = ref.replace("\\", "/").split("/")[-1]
+            candidates.append(DEFAULT_MODELS_DIR / tail / "config.json")
+    for cfg_fp in candidates:
+        if cfg_fp.is_file():
+            try:
+                cfg = json.loads(cfg_fp.read_text(encoding="utf-8"))
+                archs = cfg.get("architectures") or []
+                mtype = str(cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type") or "").lower()
+                if any(a in ("Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM") for a in archs):
+                    return True
+                if mtype in ("qwen4_moe", "qwen4_exp"):
+                    return True
+                return False
+            except Exception:
+                pass
+    combined = f"{resolved_model} {raw_model or ''}".lower()
+    return "qwen4" in combined
+
+
+_WSL_PATH_EXPORT = 'export PATH="$HOME/.solokv-venv/bin:$HOME/.venv/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:$HOME/.local/bin:$PATH"; '
+
+
 def _probe_wsl_solokv() -> bool:
     """Checks on native Windows whether WSL2 has both `solokv` and `vllm` installed for transparent passthrough."""
     if os.name != "nt":
@@ -287,7 +326,7 @@ def _probe_wsl_solokv() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["wsl", "-e", "bash", "-lc", "command -v solokv >/dev/null 2>&1 && python3 -c 'import vllm' >/dev/null 2>&1"],
+            ["wsl", "-e", "bash", "-lc", _WSL_PATH_EXPORT + "command -v solokv >/dev/null 2>&1 && python3 -c 'import vllm' >/dev/null 2>&1"],
             capture_output=True,
             timeout=5,
             check=False,
@@ -422,6 +461,13 @@ def _select_serve_backend(requested_backend: str, model_arg: str | None) -> str:
         return b
     if not model_arg:
         return "native"
+    if not _is_vllm_paged_supported_model(model_arg, model_arg):
+        print(
+            f"[SoloKV Auto-Backend] Paged vLLM backend currently targets Qwen4 QSA architectures; "
+            f"routing `{model_arg}` to standalone PyTorch/Triton `SoloKVEngine` (`--backend native`).",
+            flush=True,
+        )
+        return "native"
     has_vllm = importlib.util.find_spec("vllm") is not None
     if has_vllm:
         try:
@@ -532,7 +578,7 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         for ek in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_ENDPOINT", "MODELSCOPE_API_TOKEN", "SOLOKV_HUB"):
             if os.environ.get(ek):
                 env_exports.append(f"{ek}={shlex.quote(os.environ[ek])}")
-        prefix = (" ".join(env_exports) + " ") if env_exports else ""
+        prefix = _WSL_PATH_EXPORT + ((" ".join(env_exports) + " ") if env_exports else "")
         cmd_str = prefix + " ".join(shlex.quote(x) for x in wsl_args)
         print(f"[SoloKV Windows -> WSL2 Bridge] Launching official vLLM backend on http://{args.host}:{args.port} ...", flush=True)
         proc = subprocess.Popen(["wsl", "-e", "bash", "-lc", cmd_str])
@@ -563,11 +609,37 @@ def _cmd_serve(args: argparse.Namespace) -> None:
             else:
                 resolved_model = model_arg
 
+        if not _is_vllm_paged_supported_model(resolved_model, model_arg):
+            raise SystemExit(
+                f"[SoloKV] `--backend vllm` currently supports Qwen4 QSA architectures (`Qwen4MoeForConditionalGeneration`), "
+                f"whereas `{model_arg}` uses a different backbone. Run without `--backend vllm` (or pass `--backend native`) "
+                f"to serve `{model_arg}` with true shared-KV compression via `SoloKVEngine`."
+            )
+
+        extra_check = [x for x in (getattr(args, "extra_vllm_args", None) or []) if x != "--"]
+        for idx_arg, tok_arg in enumerate(extra_check):
+            tp_val: int | None = None
+            if tok_arg in ("-tp", "--tensor-parallel-size") and idx_arg + 1 < len(extra_check):
+                try:
+                    tp_val = int(extra_check[idx_arg + 1])
+                except ValueError:
+                    pass
+            elif tok_arg.startswith("--tensor-parallel-size="):
+                try:
+                    tp_val = int(tok_arg.split("=", 1)[1])
+                except ValueError:
+                    pass
+            if tp_val is not None and tp_val > 1:
+                raise SystemExit(
+                    f"[SoloKV] Detected `--tensor-parallel-size {tp_val}`: the open-source SoloKV v0.2 vLLM plugin "
+                    f"currently targets single-GPU (`TP=1`) execution."
+                )
+
         cache_fp = _auto_resolve_cache_file(resolved_model, model_arg, tier, args.cache)
         if cache_fp is None or not cache_fp.exists():
             raise SystemExit(
                 f"[SoloKV] Could not locate `solokv_{tier}.safetensors` for {args.model}. "
-                f"For a custom model, extract a pack first via `solokv fit {args.model} -o ./solokv_caches --calibrate` "
+                f"For a custom model, extract calibrated weights first via `solokv fit {args.model} -o ./solokv_caches --calibrate` "
                 f"and pass `--cache ./solokv_caches`."
             )
 
@@ -575,8 +647,30 @@ def _cmd_serve(args: argparse.Namespace) -> None:
         env["SOLOKV_VLLM_ENABLE"] = "1"
         env["SOLOKV_VLLM_SAFETENSORS"] = str(cache_fp.resolve())
         env["SOLOKV_VLLM_TIER"] = tier
-        if resolved_model.lower().startswith("myagentgpt/") or os.environ.get("SOLOKV_HUB", "").lower() == "modelscope":
-            env.setdefault("VLLM_USE_MODELSCOPE", "True")
+        wants_ms = resolved_model.lower().startswith("myagentgpt/") or os.environ.get("SOLOKV_HUB", "").lower() == "modelscope"
+        if wants_ms:
+            if importlib.util.find_spec("modelscope") is not None:
+                env.setdefault("VLLM_USE_MODELSCOPE", "True")
+            elif resolved_model.lower().startswith("myagentgpt/qwen4-35b-a3b-solokv-"):
+                resolved_model = "solokv/" + resolved_model.split("/", 1)[1]
+                env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+                print(
+                    f"[SoloKV Hub] `modelscope` package is not installed; routing via mirror `{env['HF_ENDPOINT']}` (`{resolved_model}`). "
+                    f"Install `pip install modelscope` anytime for direct ModelScope downloads.",
+                    flush=True,
+                )
+            else:
+                raise SystemExit(
+                    f"[SoloKV] Model `{resolved_model}` requests ModelScope download, but `modelscope` is not installed. "
+                    f"Run `pip install modelscope` first."
+                )
+
+        if not Path(resolved_model).exists():
+            print(
+                f"[SoloKV Notice] Remote checkpoint `{resolved_model}` is not yet in local directory `{DEFAULT_MODELS_DIR}`; "
+                f"vLLM will download backbone weights on first launch (subsequent runs start directly from local cache).",
+                flush=True,
+            )
 
         dtype_req = getattr(args, "dtype", "auto")
         raw_offload = float(getattr(args, "cpu_offload_gb", -1.0))
@@ -604,28 +698,28 @@ def _cmd_serve(args: argparse.Namespace) -> None:
                 if 7.5 <= vram_gb < 11.0:
                     cpu_offload = 16.0
                     if abs(gpu_util - 0.88) < 1e-4:
-                        gpu_util = 0.92
+                        gpu_util = 0.85
                     print(
                         f"[SoloKV Auto-Fit] Detected ~{vram_gb:.1f} GB GPU: enabling `--cpu-offload-gb {cpu_offload} --gpu-util {gpu_util}` "
-                        f"(pass `--cpu-offload-gb 0` to override).",
+                        f"(requires >=48-64 GB system RAM and runs at PCIe offload speed; pass `--cpu-offload-gb 0` to override).",
                         flush=True,
                     )
                 elif 11.0 <= vram_gb <= 14.2:
                     cpu_offload = 14.0
                     if abs(gpu_util - 0.88) < 1e-4:
-                        gpu_util = 0.92
+                        gpu_util = 0.85
                     print(
                         f"[SoloKV Auto-Fit] Detected ~{vram_gb:.1f} GB GPU: enabling `--cpu-offload-gb {cpu_offload} --gpu-util {gpu_util}` "
-                        f"(pass `--cpu-offload-gb 0` to override).",
+                        f"(requires >=48-64 GB system RAM and runs at PCIe offload speed; pass `--cpu-offload-gb 0` to override).",
                         flush=True,
                     )
                 elif 14.2 < vram_gb <= 18.5:
                     cpu_offload = 10.0
                     if abs(gpu_util - 0.88) < 1e-4:
-                        gpu_util = 0.92
+                        gpu_util = 0.86
                     print(
                         f"[SoloKV Auto-Fit] Detected ~{vram_gb:.1f} GB GPU: enabling `--cpu-offload-gb {cpu_offload} --gpu-util {gpu_util}` "
-                        f"(pass `--cpu-offload-gb 0` to override).",
+                        f"(requires >=48 GB system RAM and runs at PCIe offload speed; pass `--cpu-offload-gb 0` to override).",
                         flush=True,
                     )
                 elif 18.5 < vram_gb <= 24.6:
@@ -1169,7 +1263,7 @@ def main(argv: list[str] | None = None) -> None:
     p_serve.add_argument("--temperature", type=float, default=None, help="Optional server default temperature (defaults to official Qwen4 Thinking 1.0; overridable per API request)")
     p_serve.add_argument("--top-p", type=float, default=None, help="Optional server default top_p (defaults to official 0.95; overridable per API request)")
     p_serve.add_argument("--top-k", type=int, default=None, help="Optional server default top_k (defaults to official 20; overridable per API request)")
-    p_serve.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for LAN)")
+    p_serve.add_argument("--host", default=_default_bind_host(), help="Bind address (defaults to 127.0.0.1 locally, 0.0.0.0 inside Docker)")
     p_serve.add_argument("--port", type=int, default=8000)
     p_serve.add_argument("extra_vllm_args", nargs=argparse.REMAINDER, help="Optional extra vLLM arguments passed after `--`")
     p_serve.set_defaults(func=_cmd_serve)

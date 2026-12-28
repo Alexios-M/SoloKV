@@ -2,10 +2,10 @@ SoloKV — Official Cross-Layer Shared KV Caching Library and Inference Runtime
 Copyright 2026-2027 The SoloKV Authors & Contributors
 
 This product includes open-source software, kernels, and calibrated cross-layer
-shared KV subspace weights developed by The SoloKV Authors at
-https://github.com/Alexios-M/SoloKV and https://huggingface.co/solokv.
+shared KV subspace weights (solokv_*.safetensors) developed by The SoloKV Authors
+(https://github.com/Alexios-M/SoloKV, https://huggingface.co/solokv).
 
-Licensed under the Apache License, Version 2.0.
-Pursuant to Section 4 of the Apache License, Version 2.0, any derivative work or
+Licensed under the Apache License, Version 2.0 (the "License").
+Pursuant to Section 4(d) of the Apache License, Version 2.0, any derivative work or
 redistribution incorporating SoloKV source code, kernels, or calibrated shared KV
 subspace weights must retain this attribution notice in its documentation or NOTICE file.

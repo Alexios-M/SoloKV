@@ -63,7 +63,7 @@ def can_use_triton_decode(
     return (
         HAS_TRITON
         and is_cuda
-        and compute_dtype == torch.bfloat16
+        and compute_dtype in (torch.bfloat16, torch.float16)
         and (r_dim % 64 == 0)
         and (d_abs % 64 == 0)
         and (d_half >= 16)
@@ -248,7 +248,7 @@ if HAS_TRITON:
         tl.store(Q_ptr + pid_b * stride_qb + pid_g * 32 + offs32, packed)
 
     @triton.jit
-    def _fp8e4m3fn_u8_to_bf16(u8):
+    def _fp8e4m3fn_u8_to_float_dt(u8, USE_BF16: tl.constexpr = True):
         u = u8.to(tl.int32) & 0xFF
         sign = (u & 0x80) << 24
         exp = (u >> 3) & 0x0F
@@ -256,7 +256,8 @@ if HAS_TRITON:
         norm_f = (sign | ((exp + 120) << 23) | (mant << 20)).to(tl.float32, bitcast=True)
         sub_f = mant.to(tl.float32) * (1.0 / 512.0)
         sub_f = tl.where((u & 0x80) != 0, -sub_f, sub_f)
-        return tl.where(exp == 0, sub_f, norm_f).to(tl.bfloat16)
+        res = tl.where(exp == 0, sub_f, norm_f)
+        return res.to(tl.bfloat16) if USE_BF16 else res.to(tl.float16)
 
     @triton.jit
     def _solokv_fused_score_kernel(
@@ -278,7 +279,9 @@ if HAS_TRITON:
         BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
         HAS_NOPE: tl.constexpr, QUANT_ROPE: tl.constexpr, QUANT_ABS: tl.constexpr,
         FP8_AS_U8: tl.constexpr = False,
+        USE_BF16: tl.constexpr = True,
     ):
+        DOT_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         pid_b = tl.program_id(0).to(tl.int64)
         pid_hb = tl.program_id(1).to(tl.int64)
         pid_t = tl.program_id(2).to(tl.int64)
@@ -316,13 +319,13 @@ if HAS_TRITON:
                     sg = tl.load(
                         CrS_ptr + pid_b * stride_crsb + offs_t * stride_crst + grp,
                         mask=mask_t, other=0.0,
-                    ).to(tl.bfloat16)[:, None]
-                    c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
-                    c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
+                    ).to(DOT_DT)[:, None]
+                    c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
+                    c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
                     d_lo = g * stride_dg + (r0 + offs32[:, None]) * stride_dr + offs_dh[None, :]
                     d_hi = g * stride_dg + (r0 + 32 + offs32[:, None]) * stride_dr + offs_dh[None, :]
-                    k1 += tl.dot(c_lo, tl.load(D1_ptr + d_lo).to(tl.bfloat16)) + tl.dot(c_hi, tl.load(D1_ptr + d_hi).to(tl.bfloat16))
-                    k2 += tl.dot(c_lo, tl.load(D2_ptr + d_lo).to(tl.bfloat16)) + tl.dot(c_hi, tl.load(D2_ptr + d_hi).to(tl.bfloat16))
+                    k1 += tl.dot(c_lo, tl.load(D1_ptr + d_lo).to(DOT_DT)) + tl.dot(c_hi, tl.load(D1_ptr + d_hi).to(DOT_DT))
+                    k2 += tl.dot(c_lo, tl.load(D2_ptr + d_lo).to(DOT_DT)) + tl.dot(c_hi, tl.load(D2_ptr + d_hi).to(DOT_DT))
             else:
                 for r0 in range(0, R_DIM, 64):
                     offs_r = r0 + offs64
@@ -332,22 +335,22 @@ if HAS_TRITON:
                             Cr_ptr + pid_b * stride_crb + offs_t[:, None] * stride_crt + offs_r[None, :],
                             mask=mask_t[:, None] & mk_r[None, :], other=0,
                         )
-                        c_r = _fp8e4m3fn_u8_to_bf16(c_r_raw)
+                        c_r = _fp8e4m3fn_u8_to_float_dt(c_r_raw, USE_BF16)
                     else:
                         c_r = tl.load(
                             Cr_ptr + pid_b * stride_crb + offs_t[:, None] * stride_crt + offs_r[None, :],
                             mask=mask_t[:, None] & mk_r[None, :], other=0.0,
-                        ).to(tl.bfloat16)
+                        ).to(DOT_DT)
                     d_p = g * stride_dg + offs_r[:, None] * stride_dr + offs_dh[None, :]
-                    k1 += tl.dot(c_r, tl.load(D1_ptr + d_p, mask=mk_r[:, None], other=0.0).to(tl.bfloat16))
-                    k2 += tl.dot(c_r, tl.load(D2_ptr + d_p, mask=mk_r[:, None], other=0.0).to(tl.bfloat16))
+                    k1 += tl.dot(c_r, tl.load(D1_ptr + d_p, mask=mk_r[:, None], other=0.0).to(DOT_DT))
+                    k2 += tl.dot(c_r, tl.load(D2_ptr + d_p, mask=mk_r[:, None], other=0.0).to(DOT_DT))
                 if QUANT_ROPE == 1:
                     k1 *= cr_sc[:, None]
                     k2 *= cr_sc[:, None]
-            kr1 = (k1 * cos_t - k2 * sin_t).to(tl.bfloat16)
-            kr2 = (k2 * cos_t + k1 * sin_t).to(tl.bfloat16)
+            kr1 = (k1 * cos_t - k2 * sin_t).to(DOT_DT)
+            kr2 = (k2 * cos_t + k1 * sin_t).to(DOT_DT)
             qm_off = pid_b * stride_qmb + pid_hb * stride_qmhb + gl * stride_qmg + offs_dh[:, None] * stride_qmd + offs_h[None, :]
-            s_tot += (tl.dot(kr1, tl.load(Q1m_ptr + qm_off).to(tl.bfloat16)) + tl.dot(kr2, tl.load(Q2m_ptr + qm_off).to(tl.bfloat16))) * scale
+            s_tot += (tl.dot(kr1, tl.load(Q1m_ptr + qm_off).to(DOT_DT)) + tl.dot(kr2, tl.load(Q2m_ptr + qm_off).to(DOT_DT))) * scale
 
         if HAS_NOPE:
             if QUANT_ABS == 2:
@@ -364,16 +367,16 @@ if HAS_TRITON:
                     sg4 = tl.load(
                         CaS_ptr + pid_b * stride_casb + offs_t[:, None] * stride_cast + g_offs[None, :],
                         mask=mask_t[:, None] & mg[None, :], other=0.0,
-                    ).to(tl.bfloat16)
+                    ).to(DOT_DT)
                     sg = tl.reshape(tl.broadcast_to(sg4[:, :, None], (BLOCK_T, 4, 32)), (BLOCK_T, 128))
                     p_u8 = tl.load(
                         Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + op[None, :],
                         mask=mask_t[:, None] & mp[None, :], other=136,
                     )
-                    c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
-                    c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
-                    s_tot += tl.dot(c_lo, tl.load(qlo_base + op[:, None], mask=mp[:, None] & mask_h[None, :], other=0.0).to(tl.bfloat16))
-                    s_tot += tl.dot(c_hi, tl.load(qhi_base + op[:, None], mask=mp[:, None] & mask_h[None, :], other=0.0).to(tl.bfloat16))
+                    c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
+                    c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
+                    s_tot += tl.dot(c_lo, tl.load(qlo_base + op[:, None], mask=mp[:, None] & mask_h[None, :], other=0.0).to(DOT_DT))
+                    s_tot += tl.dot(c_hi, tl.load(qhi_base + op[:, None], mask=mp[:, None] & mask_h[None, :], other=0.0).to(DOT_DT))
             else:
                 offs_d = tl.arange(0, BLOCK_D).to(tl.int64)
                 qt_base = Qlo_ptr + pid_b * stride_qtb + h_abs[None, :] * stride_qth
@@ -388,13 +391,13 @@ if HAS_TRITON:
                                 Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + od[None, :],
                                 mask=mask_t[:, None] & md[None, :], other=0,
                             )
-                            c_a = _fp8e4m3fn_u8_to_bf16(c_a_raw)
+                            c_a = _fp8e4m3fn_u8_to_float_dt(c_a_raw, USE_BF16)
                         else:
                             c_a = tl.load(
                                 Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + od[None, :],
                                 mask=mask_t[:, None] & md[None, :], other=0.0,
-                            ).to(tl.bfloat16)
-                        q_a = tl.load(qt_base + od[:, None], mask=md[:, None] & mask_h[None, :], other=0.0).to(tl.bfloat16)
+                            ).to(DOT_DT)
+                        q_a = tl.load(qt_base + od[:, None], mask=md[:, None] & mask_h[None, :], other=0.0).to(DOT_DT)
                         s_abs += tl.dot(c_a, q_a)
                     s_tot += s_abs * ca_sc[:, None]
                 else:
@@ -404,8 +407,8 @@ if HAS_TRITON:
                         c_a = tl.load(
                             Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + od[None, :],
                             mask=mask_t[:, None] & md[None, :], other=0.0,
-                        ).to(tl.bfloat16)
-                        q_a = tl.load(qt_base + od[:, None], mask=md[:, None] & mask_h[None, :], other=0.0).to(tl.bfloat16)
+                        ).to(DOT_DT)
+                        q_a = tl.load(qt_base + od[:, None], mask=md[:, None] & mask_h[None, :], other=0.0).to(DOT_DT)
                         s_tot += tl.dot(c_a, q_a)
 
         out_ptrs = OutS_ptr + pid_b * stride_ob + h_abs[None, :] * stride_oh + offs_t[:, None]
@@ -413,8 +416,9 @@ if HAS_TRITON:
 
     @triton.jit
     def _solokv_inplace_self_softmax_kernel(
-        S_ptr, P_ptr, Sself_ptr, Pself_ptr, T, stride_row, BLOCK_S: tl.constexpr,
+        S_ptr, P_ptr, Sself_ptr, Pself_ptr, T, stride_row, BLOCK_S: tl.constexpr, USE_BF16: tl.constexpr = True,
     ):
+        OUT_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         row = tl.program_id(0).to(tl.int64)
         base = row * stride_row
         s_self = tl.load(Sself_ptr + row).to(tl.float32)
@@ -432,12 +436,12 @@ if HAS_TRITON:
             m = m_new
 
         inv_l = 1.0 / tl.maximum(l, 1e-30)
-        tl.store(Pself_ptr + row, (tl.exp(s_self - m) * inv_l).to(tl.bfloat16))
+        tl.store(Pself_ptr + row, (tl.exp(s_self - m) * inv_l).to(OUT_DT))
         for s0 in range(0, T, BLOCK_S):
             offs = s0 + tl.arange(0, BLOCK_S).to(tl.int64)
             mk = offs < T
             v = tl.load(S_ptr + base + offs, mask=mk, other=-65000.0).to(tl.float32)
-            tl.store(P_ptr + base + offs, (tl.exp(v - m) * inv_l).to(tl.bfloat16), mask=mk)
+            tl.store(P_ptr + base + offs, (tl.exp(v - m) * inv_l).to(OUT_DT), mask=mk)
 
     @triton.jit
     def _solokv_splitkv_pv_kernel(
@@ -449,7 +453,9 @@ if HAS_TRITON:
         H: tl.constexpr, H_BLK: tl.constexpr, D_ABS: tl.constexpr,
         BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr, QUANT_ABS: tl.constexpr,
         FP8_AS_U8: tl.constexpr = False,
+        USE_BF16: tl.constexpr = True,
     ):
+        DOT_DT: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
         pid_b = tl.program_id(0).to(tl.int64)
         pid_hb = tl.program_id(1).to(tl.int64)
         pid_ds = tl.program_id(2)
@@ -480,18 +486,18 @@ if HAS_TRITON:
                 p = tl.load(
                     P_ptr + pid_b * stride_pb + h_abs[:, None] * stride_ph + offs_t[None, :],
                     mask=mask_h[:, None] & mt[None, :], other=0.0,
-                ).to(tl.bfloat16)
+                ).to(DOT_DT)
                 sg4 = tl.load(
                     CaS_ptr + pid_b * stride_casb + offs_t[:, None] * stride_cast + g_offs[None, :],
                     mask=mt[:, None] & mg[None, :], other=0.0,
-                ).to(tl.bfloat16)
+                ).to(DOT_DT)
                 sg = tl.reshape(tl.broadcast_to(sg4[:, :, None], (BLOCK_T, 4, 32)), (BLOCK_T, 128))
                 p_u8 = tl.load(
                     Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + offs_p[None, :],
                     mask=mt[:, None] & mp[None, :], other=136,
                 )
-                c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
-                c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(tl.bfloat16)
+                c_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
+                c_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg.to(tl.float32)).to(DOT_DT)
                 acc_lo += tl.dot(p, c_lo)
                 acc_hi += tl.dot(p, c_hi)
             o_base = pid_b * stride_ob + pid_s * stride_os + h_abs[:, None] * stride_oh + offs_p[None, :]
@@ -511,20 +517,20 @@ if HAS_TRITON:
                 )
                 if QUANT_ABS == 1:
                     sc = tl.load(CaS_ptr + pid_b * stride_casb + offs_t * stride_cast, mask=mt, other=0.0).to(tl.float32)
-                    p = (p.to(tl.float32) * sc[None, :]).to(tl.bfloat16)
+                    p = (p.to(tl.float32) * sc[None, :]).to(DOT_DT)
                 else:
-                    p = p.to(tl.bfloat16)
+                    p = p.to(DOT_DT)
                 if QUANT_ABS == 1 and FP8_AS_U8:
                     c_a_raw = tl.load(
                         Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + offs_d[None, :],
                         mask=mt[:, None] & md[None, :], other=0,
                     )
-                    c_a = _fp8e4m3fn_u8_to_bf16(c_a_raw)
+                    c_a = _fp8e4m3fn_u8_to_float_dt(c_a_raw, USE_BF16)
                 else:
                     c_a = tl.load(
                         Ca_ptr + pid_b * stride_cab + offs_t[:, None] * stride_cat + offs_d[None, :],
                         mask=mt[:, None] & md[None, :], other=0.0,
-                    ).to(tl.bfloat16)
+                    ).to(DOT_DT)
                 acc += tl.dot(p, c_a)
             o_base = pid_b * stride_ob + pid_s * stride_os + h_abs[:, None] * stride_oh + offs_d[None, :]
             tl.store(OutLo_ptr + o_base, acc.to(OutLo_ptr.dtype.element_ty), mask=mask_h[:, None] & md[None, :])
@@ -575,7 +581,15 @@ class SplitKVScratch:
 
 
 def allocate_splitkv_scratch(
-    B: int, H: int, G: int, d_rot: int, d_abs: int, max_t: int, quant_abs: str, device: torch.device
+    B: int,
+    H: int,
+    G: int,
+    d_rot: int,
+    d_abs: int,
+    max_t: int,
+    quant_abs: str,
+    device: torch.device,
+    compute_dtype: torch.dtype = torch.bfloat16,
 ) -> SplitKVScratch:
     h_blks = (H + 15) // 16
     n_rep = H // G
@@ -591,11 +605,12 @@ def allocate_splitkv_scratch(
     else:
         p_lo = torch.empty((B, max_splits_pv, H, d_abs), dtype=torch.float32, device=device)
         p_hi = None
+    dt = torch.float16 if compute_dtype == torch.float16 else torch.bfloat16
     return SplitKVScratch(
-        q1_m=torch.zeros((B, h_blks, g_per_blk, d_half, 16), dtype=torch.bfloat16, device=device),
-        q2_m=torch.zeros((B, h_blks, g_per_blk, d_half, 16), dtype=torch.bfloat16, device=device),
+        q1_m=torch.zeros((B, h_blks, g_per_blk, d_half, 16), dtype=dt, device=device),
+        q2_m=torch.zeros((B, h_blks, g_per_blk, d_half, 16), dtype=dt, device=device),
         s_buf=torch.empty((B, H, max_t), dtype=torch.float16, device=device),
-        p_self=torch.empty((B, H), dtype=torch.bfloat16, device=device),
+        p_self=torch.empty((B, H), dtype=dt, device=device),
         part_pv_lo=p_lo,
         part_pv_hi=p_hi,
         dummy_s=torch.ones((1,), dtype=torch.float16, device=device),
@@ -687,15 +702,20 @@ def solokv_decode_attn(
         qid_r = QUANT_MODE_TO_ID[q_rope_mode]
         qid_a = QUANT_MODE_TO_ID[q_abs_mode]
 
+        use_bf16 = compute_dtype != torch.float16
+        out_dt = torch.bfloat16 if use_bf16 else torch.float16
         if (
             scratch is None
             or scratch.q1_m.shape[0] != B
             or scratch.q1_m.shape[1] != h_blks
+            or scratch.q1_m.dtype != out_dt
             or scratch.max_t < T
             or scratch.d_abs != d_abs
             or scratch.quant_abs != q_abs_mode
         ):
-            scratch = allocate_splitkv_scratch(B, H, G, d_rot, d_abs, max(T, 256), q_abs_mode, q_rot_bgnh.device)
+            scratch = allocate_splitkv_scratch(
+                B, H, G, d_rot, d_abs, max(T, 256), q_abs_mode, q_rot_bgnh.device, compute_dtype=out_dt
+            )
 
         g_per_blk = scratch.q1_m.shape[2]
         pack_q_rot_masked(q_rot_bgnh, scratch.q1_m, scratch.q2_m)
@@ -735,13 +755,14 @@ def solokv_decode_attn(
             BLOCK_T=64, BLOCK_D=128,
             HAS_NOPE=has_nope, QUANT_ROPE=qid_r, QUANT_ABS=qid_a,
             FP8_AS_U8=fp8_as_u8,
+            USE_BF16=use_bf16,
             num_warps=4, num_stages=2,
         )
 
-        p_buf = s_buf.view(torch.bfloat16)
+        p_buf = s_buf.view(out_dt)
         _solokv_inplace_self_softmax_kernel[(B * H,)](
             s_buf, p_buf, s_self_bh.contiguous(), scratch.p_self,
-            T, s_buf.stride(1), BLOCK_S=1024, num_warps=4,
+            T, s_buf.stride(1), BLOCK_S=1024, USE_BF16=use_bf16, num_warps=4,
         )
 
         ns_pv = 1 if T <= 1024 else scratch.max_splits_pv
@@ -757,10 +778,11 @@ def solokv_decode_attn(
                 C_abs.stride(0), C_abs.stride(1), cas_sb, cas_st,
                 scratch.part_pv_lo.stride(0), scratch.part_pv_lo.stride(1), scratch.part_pv_lo.stride(2),
                 H=H, H_BLK=16, D_ABS=d_abs, BLOCK_T=bt_pv, BLOCK_D=128, QUANT_ABS=2,
+                USE_BF16=use_bf16,
                 num_warps=4, num_stages=2,
             )
-            cb_lo = scratch.part_pv_lo[:, :ns_pv].sum(dim=1).to(torch.bfloat16) if ns_pv > 1 else scratch.part_pv_lo[:, 0].to(torch.bfloat16)
-            cb_hi = scratch.part_pv_hi[:, :ns_pv].sum(dim=1).to(torch.bfloat16) if ns_pv > 1 else scratch.part_pv_hi[:, 0].to(torch.bfloat16)
+            cb_lo = scratch.part_pv_lo[:, :ns_pv].sum(dim=1).to(out_dt) if ns_pv > 1 else scratch.part_pv_lo[:, 0].to(out_dt)
+            cb_hi = scratch.part_pv_hi[:, :ns_pv].sum(dim=1).to(out_dt) if ns_pv > 1 else scratch.part_pv_hi[:, 0].to(out_dt)
             return unpermute_cbar_from_int4_lo_hi(cb_lo, cb_hi), scratch.p_self
 
         n_d = triton.cdiv(d_abs, 128)
@@ -773,9 +795,10 @@ def solokv_decode_attn(
             scratch.part_pv_lo.stride(0), scratch.part_pv_lo.stride(1), scratch.part_pv_lo.stride(2),
             H=H, H_BLK=16, D_ABS=d_abs, BLOCK_T=bt_pv, BLOCK_D=128, QUANT_ABS=qid_a,
             FP8_AS_U8=fp8_as_u8,
+            USE_BF16=use_bf16,
             num_warps=4, num_stages=2,
         )
-        c_bar = scratch.part_pv_lo[:, :ns_pv].sum(dim=1).to(torch.bfloat16) if ns_pv > 1 else scratch.part_pv_lo[:, 0].to(torch.bfloat16)
+        c_bar = scratch.part_pv_lo[:, :ns_pv].sum(dim=1).to(out_dt) if ns_pv > 1 else scratch.part_pv_lo[:, 0].to(out_dt)
         return c_bar, scratch.p_self
 
     # ---- Portable Vectorized PyTorch Matrix-Absorbed Path (Heterogeneous `q_rope_mode` x `q_abs_mode`) ----

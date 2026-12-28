@@ -619,7 +619,7 @@ class SoloKVEngine:
             d_rot=self.bb.d_rot,
         ):
             slot.scratch = allocate_splitkv_scratch(
-                batch_size, self.bb.H, self.bb.G, self.bb.d_rot, self.codec.d_abs, m_len, self.quant_abs, self.dev
+                batch_size, self.bb.H, self.bb.G, self.bb.d_rot, self.codec.d_abs, m_len, self.quant_abs, self.dev, compute_dtype=self.dt
             )
         return slot
 
