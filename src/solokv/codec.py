@@ -167,7 +167,7 @@ class SoloKVCodec(nn.Module):
         return k_full, v_full
 
     def make_optimizer(self, rel_lr: float = 2.0e-3, scale_lr: float = 3.0e-3) -> torch.optim.AdamW:
-        """RMS-adaptive AdamW optimizer over ONLY the lightweight SoloKV projection matrices."""
+        """RMS-adaptive AdamW optimizer over the SoloKV projection matrices."""
         groups: list[dict[str, Any]] = []
         for name, p in self.named_parameters():
             if p is None or p.numel() == 0:

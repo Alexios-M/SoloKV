@@ -90,8 +90,9 @@ docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/huggingface:/root/.cac
 solokv serve /path/to/your/local/Qwen4-35B-A3B --mtp
 
 # Option B — Pull 1:1 Pre-Calibrated Checkpoints (downloads base weights on first run, cached locally thereafter):
-solokv serve Qwen4-35B-A3B-SoloKV-INT4               # 24 GB / 32 GB single GPU · 20x auto-matched
-solokv serve Qwen4-35B-A3B-SoloKV-FP8 --mtp          # 48 GB+ workstation GPU · 10x + Native MTP
+solokv serve Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB single GPU · 20x tier · full-VRAM 256K+
+solokv serve Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB single GPU · 40x tier · pure-VRAM 256K
+solokv serve Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ workstation GPU · 10x + Native MTP
 
 # Memory-Constrained 12 GB – 16 GB GPU + >=48–64 GB System RAM (offloads MoE weights over PCIe at reduced decode speed):
 solokv serve Qwen4-35B-A3B-SoloKV-INT4 --max-len 65536
@@ -207,9 +208,9 @@ Single-slot cross-layer shared KV caching is naturally suited to modern hybrid a
 | **Sparse & Latent Hybrid Attention** | GLM-5 series, DeepSeek series | Open for latent-adapter PRs | Community runtime PRs welcome |
 | **Standard Full-Attention** | Llama, Mistral, Gemma, Qwen3 dense | Supported (multi-slot extensible) | PyTorch / Triton `SoloKVEngine` |
 
-Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged runtime integrations across vLLM, SGLang, and llama.cpp. More pre-calibrated model adaptations are in active preparation.
+Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged or tensor-parallel runtime integrations across vLLM, SGLang, and llama.cpp. More pre-calibrated model adaptations are in active preparation.
 
-For multi-GPU tensor-parallel (`TP=2/4/8`) cluster deployment or custom model adaptation inquiries, feel free to open a GitHub Issue or contact [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com).
+For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com).
 
 ---
 

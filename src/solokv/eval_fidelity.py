@@ -1,13 +1,4 @@
-"""Fast Near-Lossless Fidelity & Decode Speed Evaluator for SoloKV.
-
-Measures the exact metrics used across top Hugging Face quantization & KV-compression releases
-(Unsloth, ISTA-DASLab, KLD studies) in ~1-2 minutes on a single GPU:
-  1. Teacher-forced Decode Perplexity (`PPL` & `delta_PPL`) over long compressed context
-  2. Forward KL-Divergence (`Mean KLD` & `Median KLD`, `KL(P_official || P_solokv)` in nats/tok)
-  3. Top-1 Next-Token Agreement (`%`) & Top-5 Token Overlap (`%`) vs uncompressed Official `1x`
-  4. Multi-Key Long-Context Passkey / Needle Retrieval (`100%` exact recall check)
-  5. Steady-State Single-Slot Decode KV VRAM & `tok/s` Table (`32K / 128K / 256K / 1M`)
-"""
+"""Autoregressive perplexity, forward KL divergence, token agreement, and passkey retrieval evaluation."""
 from __future__ import annotations
 
 import gc
@@ -331,7 +322,7 @@ def benchmark_steady_state_decode_table(
 
 
 @torch.no_grad()
-def run_lossless_verification_suite(
+def evaluate_fidelity_suite(
     backbone: SoloKVBackbone,
     cache_dir: str | Path,
     eval_ids: torch.Tensor,
@@ -341,7 +332,7 @@ def run_lossless_verification_suite(
     eval_len: int = 128,
     batch_size: int = 4,
 ) -> dict[str, Any]:
-    """Complete ~5-10 min Near-Lossless Verification Triad (PPL + KLD + Top-1 + RULER Passkey + Speed Table)."""
+    """Evaluates autoregressive PPL, stepwise KLD, Top-1/Top-5 token overlap, passkey recall, and decode speed."""
     c_dir = Path(cache_dir)
     assert eval_ids.shape[1] >= ctx_len + eval_len, f"eval_ids length {eval_ids.shape[1]} < {ctx_len + eval_len}"
 

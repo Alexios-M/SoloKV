@@ -135,8 +135,8 @@ class SoloKVRuntimeState:
                 elif req.auto_fit_if_missing:
                     self.loading_message = "Computing closed-form SoloKV shared-KV projection (~45s)..."
                     sample_texts = [
-                        "Explain how multi-layer transformer residual streams share low-rank representations across depth, "
-                        "and implement an asynchronous Python HTTP batch worker with exponential backoff and JSON validation.\n" * 16
+                        "Distributed storage engines rely on write-ahead logging, snapshot isolation, and consensus protocols "
+                        "to preserve linearizability across replicas, while asynchronous Python worker pools schedule bounded I/O batches.\n" * 16
                         for _ in range(8)
                     ]
                     enc = tok(sample_texts, return_tensors="pt", truncation=True, max_length=512, padding="max_length")

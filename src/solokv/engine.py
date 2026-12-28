@@ -1,8 +1,8 @@
-"""Non-Invasive SoloKV Inference Engine & Live VRAM-Saving Telemetry.
+"""Standalone PyTorch and Triton inference engine for SoloKV single-slot KV caching.
 
-Patches ONLY the `self_attn.forward` of full/sparse attention layers (`L_fa` layers) while executing
-the outer `hf_model` forward pass 100% natively — preserving Qwen4's 20.5B Per-Layer N-gram Embedding (PLE),
-Hyper-Connections / GatedResidual streams, Gated DeltaNet linear layers, and FP8 MoE routers untouched.
+Patches `self_attn.forward` on full/sparse attention layers (`L_fa` layers) while executing
+the outer `hf_model` forward pass unchanged, preserving Per-Layer N-gram Embeddings (PLE),
+Hyper-Connections / GatedResidual streams, Gated DeltaNet linear layers, and MoE routers.
 """
 from __future__ import annotations
 
@@ -471,7 +471,7 @@ class SoloKVEngine:
                             return attn_out, None
                         return attn_out
 
-                    # ---- Case 2: Autoregressive Decode Step (S == 1) Reading ONLY SoloKV Single Slot ----
+                    # ---- Case 2: Autoregressive Decode Step (S == 1) Reading Shared SoloKV Single Slot ----
                     T = slot.seq_len
                     if pos_idx == 0:
                         c_step = cos_in[0, 0, :d_rot].to(device=self.dev, dtype=torch.float32)
@@ -719,7 +719,7 @@ class SoloKVEngine:
         eos_token_ids: set[int] | None = None,
         prefill_chunk_size: int = 16384,
     ) -> Iterator[tuple[torch.Tensor, dict[str, Any]]]:
-        """Streams `(next_token_ids [B, 1], live_telemetry)` using ONLY the single shared SoloKV slot."""
+        """Streams `(next_token_ids [B, 1], live_telemetry)` from the single shared SoloKV slot."""
         B, S = input_ids.shape
         need_len = max(256, S + max_new_tokens + 8)
         slot = self.create_slot(batch_size=B, max_seq_len=need_len)

@@ -151,8 +151,8 @@ from solokv import (
     SoloKVCodec,
     SoloKVEngine,
     calibrate_solokv_codec,
+    evaluate_fidelity_suite,
     fit_solokv_codec,
-    run_lossless_verification_suite,
 )
 from solokv.eval_fidelity import _collect_official_decode_distributions, evaluate_solokv_tier_fidelity
 from solokv.kernels import apply_partial_rope_hf
@@ -542,16 +542,16 @@ def run_all_tests() -> None:
         flush=True,
     )
     # Full rank for 4 layers x (G=2, hd=128, d_rot=32, d_nope=96):
-    # D_r_tot = 4 * 2 * 32 = 256; D_a_tot = 4 * (2 * 96 + 2 * 128) = 1792 -> d_slot = 2048!
+    # D_r_tot = 4 * 2 * 32 = 256; D_a_tot = 4 * (2 * 96 + 2 * 128) = 1792 -> d_slot = 2048.
     cal_large = torch.randint(10, 240, (48, 64), device=dev, dtype=torch.long)
-    codec_lossless = fit_solokv_codec(bb, cal_large, d_slot=2048, block_rope_dims=256, tier="bf16", batch_size=8)
+    codec_ref = fit_solokv_codec(bb, cal_large, d_slot=2048, block_rope_dims=256, tier="bf16", batch_size=8)
     eval_reg_ids = torch.randint(10, 240, (4, 52), device=dev, dtype=torch.long)
     ref_idx_r, ref_lp_r, off_ppl_r = _collect_official_decode_distributions(
         bb, eval_reg_ids, ctx_len=36, eval_len=16, batch_size=2
     )
     fid_bf16_reg = evaluate_solokv_tier_fidelity(
         backbone=bb,
-        codec=codec_lossless,
+        codec=codec_ref,
         tier="bf16",
         eval_ids=eval_reg_ids,
         ref_topk_idx_batches=ref_idx_r,
@@ -576,7 +576,7 @@ def run_all_tests() -> None:
         "[TEST 3/7] Regression Test: Multi-Chunk Prefill (`S > prefill_chunk_size`) + S=1 Decode Parity (Top-1 >= 99%)...",
         flush=True,
     )
-    eng_chunk = SoloKVEngine(backbone=bb, codec=codec_lossless, tier="bf16", max_seq_len=128)
+    eng_chunk = SoloKVEngine(backbone=bb, codec=codec_ref, tier="bf16", max_seq_len=128)
     try:
         chunk_matches = 0
         chunk_total = 0
@@ -586,7 +586,7 @@ def run_all_tests() -> None:
             slot_c = eng_chunk.create_slot(batch_size=B_c, max_seq_len=128)
             eng_chunk._active_slot = slot_c
             lin_c = eng_chunk._make_hybrid_cache()
-            # Force 3 prefill chunks (`0:14`, `14:28`, `28:36`) to test `t0_p > 0` continuation prefill!
+            # Force 3 prefill chunks (`0:14`, `14:28`, `28:36`) to test `t0_p > 0` continuation prefill.
             out_c = None
             for c0, c1 in ((0, 14), (14, 28), (28, 36)):
                 p_ids = torch.arange(c0, c1, dtype=torch.long, device=dev).unsqueeze(0).expand(B_c, -1)
@@ -679,7 +679,7 @@ def run_all_tests() -> None:
             eng.unmount()
 
         eval_ids = torch.randint(10, 240, (4, 48), device=dev, dtype=torch.long)
-        lossless_rep = run_lossless_verification_suite(
+        fidelity_rep = evaluate_fidelity_suite(
             backbone=bb,
             cache_dir=td_p,
             eval_ids=eval_ids,
@@ -689,8 +689,8 @@ def run_all_tests() -> None:
             eval_len=12,
             batch_size=2,
         )
-        assert "official_ppl" in lossless_rep and "fp8" in lossless_rep["fidelity"]
-        print("  -> Lossless evaluator suite OK:", lossless_rep["fidelity"]["fp8"], flush=True)
+        assert "official_ppl" in fidelity_rep and "fp8" in fidelity_rep["fidelity"]
+        print("  -> Fidelity evaluator suite OK:", fidelity_rep["fidelity"]["fp8"], flush=True)
 
         print("[TEST 6/7] Verifying Local API Host + Persistent Lifecycle + 4-Repo Catalog...", flush=True)
         rt_state = SoloKVRuntimeState(host="127.0.0.1", port=8765)

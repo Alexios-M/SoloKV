@@ -283,7 +283,7 @@ def _default_bind_host() -> str:
 
 
 def _is_vllm_paged_supported_model(resolved_model: str, raw_model: str | None = None) -> bool:
-    """Returns True ONLY for Qwen4 QSA architectures supported by `solokv.vllm_plugin`."""
+    """Returns True for Qwen4 QSA architectures supported by `solokv.vllm_plugin`."""
     candidates: list[Path] = []
     for ref in (resolved_model, raw_model or ""):
         if not ref:
@@ -526,7 +526,7 @@ def _auto_resolve_cache_file(resolved_model: str, model_arg: str, tier: str, exp
         except FileNotFoundError:
             pass
 
-    # 2) Zero-config auto-fetch of the ~35-65 MB pre-calibrated cache file for any Qwen4-35B-A3B checkpoint!
+    # 2) Zero-config auto-fetch of the ~35-65 MB pre-calibrated cache file for any Qwen4-35B-A3B checkpoint.
     if _is_qwen4_35b_a3b_family(resolved_model, model_arg):
         default_pack = (
             "MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches"
@@ -967,7 +967,7 @@ def _cmd_run(args: argparse.Namespace) -> None:
     port = int(getattr(args, "port", 8000))
     force_local = getattr(args, "local", False)
 
-    # 1) Human-friendly zero-VRAM attach: if `solokv serve` is already running on host:port, chat with it directly!
+    # 1) Zero-VRAM attach: if `solokv serve` is already running on host:port, connect to it directly.
     if not force_local:
         active_models = _probe_vllm_models(host, port)
         if active_models:
@@ -1132,14 +1132,14 @@ def _cmd_fit(args: argparse.Namespace) -> None:
                 flush=True,
             )
         base_corpus = [
-            "In modern large language models, every attention block reads from and writes back into the same residual stream, "
-            "causing cross-layer key and value subspaces to correlate strongly across network depth.\n",
+            "Modern operating systems coordinate virtual memory paging, copy-on-write fork semantics, and non-blocking epoll event loops "
+            "to sustain predictable tail latency under concurrent network workloads.\n",
             "def async_batch_pipeline(items, concurrency=32):\n    '''High-throughput local batch document processor.'''\n"
             "    results = [process_record(x) for x in items]\n    return {'count': len(results), 'ok': True}\n",
-            "企业本地私有化部署大模型时，长上下文与多并发批处理的显存瓶颈主要来自逐层累加的 KV 缓存，将多层缓存离线归并为唯一一份共享缓存即可显著提升单卡并发容量。\n",
-            "Theorem: Let W be the diagonal expected attention-output sensitivity matrix. Orthogonal slice partitioning separates "
-            "rotary key channels from position-free channels, enabling query-side matrix absorption without per-token value expansion.\n",
-            "SELECT department, COUNT(*) AS active_users, AVG(latency_ms) AS p50_ms FROM inference_events "
+            "在现代编译器后端设计中，静态单赋值形式通过显式维护变量定义与使用链，使常量传播、死代码消除和寄存器分配能够在统一控制流图上高效完成。\n",
+            "Let A be a real symmetric positive-definite matrix of dimension n. Its Cholesky factorization A = L L^T exists uniquely "
+            "with positive diagonal entries on the lower-triangular factor L, reducing linear system solves to two triangular sweeps.\n",
+            "SELECT department, COUNT(*) AS active_users, AVG(latency_ms) AS p50_ms FROM service_events "
             "WHERE created_at >= CURRENT_DATE - INTERVAL '7 days' GROUP BY department ORDER BY active_users DESC;\n",
             "在分布式一致性协议中，Raft 通过领导者选举与日志复制两阶段状态机保证线性一致性，节点在网络分区恢复后会自动截断未提交的冲突日志分支。\n",
             "class LRUScheduler:\n    def __init__(self, capacity: int):\n        self.cap = capacity\n        self.slots = {}\n"
@@ -1195,7 +1195,7 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     import torch
     from transformers import AutoTokenizer
     from .backbone import SoloKVBackbone
-    from .eval_fidelity import run_lossless_verification_suite
+    from .eval_fidelity import evaluate_fidelity_suite
 
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     tok = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
@@ -1207,12 +1207,12 @@ def _cmd_bench(args: argparse.Namespace) -> None:
     eval_corpus = [
         "Distributed storage engines rely on write-ahead logs, snapshot isolation, and deterministic consensus state machines to guarantee linearizability under network partitions.\n" * 48,
         "def dijkstra_shortest_path(graph, source):\n    import heapq\n    dist = {node: float('inf') for node in graph}\n    dist[source] = 0\n    pq = [(0, source)]\n" * 48,
-        "在大型语言模型推理系统中，跨层共享键值缓存通过将多头注意力投影折叠到查询与输出矩阵，在无需额外在线旋转开销的前提下显著降低长文本显存占用。\n" * 48,
+        "关系型数据库查询优化器基于动态规划与直方图基数估计在哈希连接、归并连接与嵌套循环连接之间选择最低代价物理执行计划。\n" * 48,
         "Consider a continuous-time Markov chain on a finite state space with generator matrix Q. Its stationary distribution pi satisfies pi Q = 0 and sum_i pi_i = 1.\n" * 48,
     ]
     texts = [eval_corpus[i % len(eval_corpus)] for i in range(args.num_seqs)]
     eval_ids = tok(texts, return_tensors="pt", truncation=True, max_length=total_len, padding="max_length")["input_ids"][:, :total_len]
-    report = run_lossless_verification_suite(
+    report = evaluate_fidelity_suite(
         backbone=bb,
         cache_dir=c_dir,
         eval_ids=eval_ids,

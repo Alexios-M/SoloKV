@@ -1,14 +1,11 @@
-"""Lightweight Frozen-Backbone Calibration (`Cal`) for SoloKV Single-Slot Projections.
+"""Frozen-backbone subspace calibration for SoloKV single-slot projections.
 
-Optimizes ONLY the `~33-65 MB` single-slot projection matrices `(E, D, far_k_log_scale)` while keeping
-100% of the base LLM weights frozen (`0` base gradients, `0` base weight modifications).
-
-Supports ANY architecture out-of-the-box (including `Qwen4Moe` with `hc_count=4` Hyper-Connections,
-Layer-2 `PLE`, `GatedDeltaNet`, and `FineGrainedFP8` / `4-bit` quantized MoE backbones):
-  1. End-to-End Closed-Loop KL + Focal-Attention + Subspace + Step-0 Anchor Distillation
-     (patches `self_attn.forward` non-invasively while executing the native `backbone.core` forward pass).
-  2. Fast Layerwise Exact Teacher-State Attention-Output + Subspace Distillation fallback
-     (if an environment's quantized operator lacks input-grad support or when `mode="layerwise"`).
+Updates the single-slot projection matrices `(E, D, far_k_log_scale)` while keeping base model
+parameters frozen (`0` base gradients, `0` base weight modifications):
+  1. End-to-end closed-loop KL, focal-attention, subspace, and step-0 anchor distillation
+     (patches `self_attn.forward` non-invasively during the native `backbone.core` forward pass).
+  2. Layerwise teacher-state attention-output and subspace distillation fallback
+     (used when quantized operators do not expose input gradients or when `mode="layerwise"`).
 """
 from __future__ import annotations
 
@@ -74,14 +71,14 @@ def _diff_exact_d0_gqa_attn(
     for q0 in range(0, S, q_chunk):
         q1 = min(S, q0 + q_chunk)
         q_blk = qg[:, :, :, q0:q1, :]                     # [B, G, n_rep, Q_c, hd]
-        # Only need keys 0 .. q1-1 for strictly causal j < t!
+        # Slice keys 0 .. q1-1 for strictly causal j < t.
         kf_sub = kf_f[:, :, :q1, :]                       # [B, G, q1, hd]
         vf_sub = vf_f[:, :, :q1, :]                       # [B, G, q1, hd]
 
         scores_far = torch.einsum("bgnqd,bgkd->bgnqk", q_blk, kf_sub) * scale  # [B, G, n_rep, Q_c, q1]
         q_idx = torch.arange(q0, q1, device=q_rot.device).unsqueeze(1)
         k_idx = torch.arange(0, q1, device=q_rot.device).unsqueeze(0)
-        strict_past_mask = k_idx < q_idx                  # strictly j < t (diagonal j == t is handled by s_self!)
+        strict_past_mask = k_idx < q_idx                  # strictly j < t (diagonal j == t is handled by s_self)
         scores_far = scores_far.masked_fill(~strict_past_mask.view(1, 1, 1, q1 - q0, q1), -1.0e9)
 
         s_self_blk = s_self_all[:, :, :, q0:q1].unsqueeze(-1)  # [B, G, n_rep, Q_c, 1]
@@ -270,7 +267,7 @@ def _compute_layerwise_distill_loss(
     codec: SoloKVCodec,
     targets: dict[str, Any],
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Fast exact per-layer attention-output + KV subspace distillation using ONLY unquantized BF16 `self_attn`."""
+    """Layerwise attention-output and KV subspace distillation over unquantized BF16 `self_attn`."""
     dt = backbone.dtype
     L = backbone.L_fa
     B, S = targets["ks"][0].shape[:2]

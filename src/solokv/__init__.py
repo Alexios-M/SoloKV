@@ -5,8 +5,8 @@ from .calibrate import calibrate_solokv_codec
 from .codec import SoloKVCodec, fit_solokv_codec
 from .engine import SoloKVEngine, mount_solokv
 from .eval_fidelity import (
+    evaluate_fidelity_suite,
     evaluate_passkey_retrieval,
-    run_lossless_verification_suite,
 )
 from .vllm_plugin import SoloKVPagedLayout, enable_solokv_vllm
 
@@ -20,8 +20,8 @@ __all__ = [
     "SoloKVPagedLayout",
     "calibrate_solokv_codec",
     "enable_solokv_vllm",
+    "evaluate_fidelity_suite",
     "evaluate_passkey_retrieval",
     "fit_solokv_codec",
     "mount_solokv",
-    "run_lossless_verification_suite",
 ]

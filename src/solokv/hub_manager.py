@@ -1,4 +1,4 @@
-"""Hardware Detector & Dual-Hub (ModelScope Domestic + HuggingFace Global) Model Manager."""
+"""Hardware detection and Hugging Face / ModelScope download helpers."""
 from __future__ import annotations
 
 import os
@@ -53,19 +53,19 @@ PRESET_CATALOG: list[dict[str, Any]] = [
         "merged_layers": "10 Layers -> 1 Shared KV Cache (5x–40x KV)",
         "tiers": ["bf16", "fp8", "int4", "extreme"],
         "recommended_tier": "fp8",
-        "notes": "Unquantized full BF16 weights paired with calibrated shared-KV cache packs for workstation & multi-GPU deployments.",
+        "notes": "Unquantized full BF16 weights paired with calibrated shared-KV subspace weights for 80 GB+ workstation deployments.",
     },
     {
         "id": "qwen4-35b-a3b-caches-only",
         "title": "Qwen4-35B-A3B-SoloKV-Caches",
-        "badge": "226 MB · Shared-KV Pack",
+        "badge": "226 MB · Shared-KV Weights",
         "hf_repo": "solokv/Qwen4-35B-A3B-SoloKV-Caches",
         "ms_repo": "MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches",
         "upstream_base": "Qwen/Qwen4-35B-A3B",
         "merged_layers": "BF16 (5x) + FP8 (10x) + INT4 (20x) + Extreme (40x)",
         "tiers": ["fp8", "int4", "bf16", "extreme"],
         "recommended_tier": "fp8",
-        "notes": "Standalone calibrated .safetensors shared-KV cache pack. Pairs directly with any existing local Qwen4-35B-A3B checkpoint.",
+        "notes": "Standalone calibrated .safetensors shared-KV subspace weights for any existing local Qwen4-35B-A3B checkpoint.",
     },
 ]
 

@@ -90,8 +90,9 @@ docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/modelscope:/root/.cach
 solokv serve /你的本地模型路径 --mtp
 
 # 方式 B — 拉取 1:1 预校准即用权重（首次启动自动下载主干权重并缓存至本地，后续秒起）：
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4        # 24 GB / 32 GB 主力消费级显卡 · 自动匹配 20x
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8 --mtp   # 48 GB+ 工作站显卡 · 10x + 原生 MTP
+solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB 单卡 · 20x 档纯显存 256K+
+solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB 单卡 · 40x 档纯显存直上 256K
+solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ 工作站显卡 · 10x + 原生 MTP
 
 # 12 GB – 16 GB 显卡 + >=48–64 GB 系统内存混合卸载（通过 PCIe 流式卸载部分 MoE 权重，解码速度受总线带宽限制，适合本地长文验证）：
 solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --max-len 65536
@@ -207,9 +208,9 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 | **稀疏与潜空间混合注意力** | GLM-5 系列、DeepSeek 系列 | 开放潜空间子空间接口 PR | 欢迎社区共建算子接入 |
 | **标准深层全注意力模型** | Llama、Mistral、Gemma、Qwen3 稠密系列 | 已支持（可扩展多槽分组共享） | PyTorch / Triton `SoloKVEngine` |
 
-更多主流开源模型的预校准适配权重正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 预校准适配、潜空间与多槽分组扩展，以及 vLLM、SGLang、llama.cpp 分页后端集成。
+更多主流开源模型的预校准适配权重正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 预校准适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp 的分页与多卡并行后端集成。
 
-如有企业多卡张量并行（`TP=2/4/8`）集群部署或专有模型适配交流需求，可通过 GitHub Issue 或联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。
+如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。
 
 ---
 

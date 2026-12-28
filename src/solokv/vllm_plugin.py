@@ -1504,7 +1504,7 @@ def _install_vllm_patches() -> None:
 
     # 1. Patch hybrid Mamba+Attention 1-token page size calculation in AttentionBackend.customize_spec
     # so `cache_config.block_size` and `cache_config.mamba_page_size_padded` match `layout.row_bytes` to the byte,
-    # while keeping prefix-cache block granularity <= Official 1x (1,088 tokens, 2,048 B/tok) whenever prefix caching is ON!
+    # while keeping prefix-cache block granularity <= Official 1x (1,088 tokens, 2,048 B/tok) whenever prefix caching is ON.
     def _effective_spec_row_bytes(layout_obj: SoloKVPagedLayout, cache_cfg: Any) -> int:
         if (
             cache_cfg is not None
@@ -1520,26 +1520,30 @@ def _install_vllm_patches() -> None:
     def _patched_base_customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
         layout: SoloKVPagedLayout | None = _ACTIVE_STATE.get("layout")
         cfg = get_current_vllm_config_or_none()
-        if (
-            layout is not None
-            and cfg is not None
-            and getattr(cfg.model_config, "architecture", "") in (
+        if layout is not None and cfg is not None:
+            arch_name = getattr(cfg.model_config, "architecture", "")
+            if arch_name and arch_name not in (
                 "Qwen4MoeForConditionalGeneration",
                 "Qwen4ExpForConditionalGeneration",
                 "Qwen4ExpForCausalLM",
-            )
-            and spec.state_content_bytes is None
-            and spec.cache_role != SparseCacheRole.INDEXER
-        ):
-            eff_bytes = _effective_spec_row_bytes(layout, getattr(cfg, "cache_config", None))
-            return replace(
-                spec,
-                num_kv_heads=1,
-                num_head_slots=1,
-                dtype=torch.uint8,
-                kv_quant_mode=KVQuantMode.CUSTOM,
-                state_content_bytes=eff_bytes,
-            )
+            ):
+                if not _ACTIVE_STATE.get("warned_unsupported_arch"):
+                    _ACTIVE_STATE["warned_unsupported_arch"] = True
+                    print(
+                        f"[SoloKV-vLLM Warning] Target architecture `{arch_name}` is not a Qwen4 QSA model; "
+                        f"paged vLLM hook bypassed. Use `solokv serve <model> --backend native` for general architectures.",
+                        flush=True,
+                    )
+            elif spec.state_content_bytes is None and spec.cache_role != SparseCacheRole.INDEXER:
+                eff_bytes = _effective_spec_row_bytes(layout, getattr(cfg, "cache_config", None))
+                return replace(
+                    spec,
+                    num_kv_heads=1,
+                    num_head_slots=1,
+                    dtype=torch.uint8,
+                    kv_quant_mode=KVQuantMode.CUSTOM,
+                    state_content_bytes=eff_bytes,
+                )
         return orig_attn_backend_customize.__func__(cls, spec)  # type: ignore[attr-defined]
 
     AttentionBackend.customize_spec = _patched_base_customize_spec  # type: ignore[assignment]
@@ -1550,7 +1554,7 @@ def _install_vllm_patches() -> None:
     def _patched_qsa_warmup(worker: Any) -> None:
         if _ACTIVE_STATE.get("layout") is None:
             return orig_warmup(worker)
-        # Still warm up the QSA Indexer MQA decode & gvr_2 top-k kernels!
+        # Warm up the QSA Indexer MQA decode & gvr_2 top-k kernels.
         qsa_idx_mod = qsa_mod
         indexer = None
         for layer in worker.get_model().modules():
@@ -1616,7 +1620,7 @@ def _install_vllm_patches() -> None:
             self._solokv_enabled = False
             return
 
-        # Exclude MTP draft layer (`layer_id >= config.num_hidden_layers`) from 10-layer target SoloKV slot!
+        # Exclude MTP draft layer (`layer_id >= config.num_hidden_layers`) from target SoloKV slot.
         fa_layer_ids = [
             i for i, lt in enumerate(config.layer_types)
             if lt in ("indexed_attention", "full_attention")
@@ -2227,7 +2231,7 @@ def _install_vllm_patches() -> None:
         else:
             _run_absorbed_slice(0, num_tokens)
 
-        # 5. On the last full-attention layer (`layer_id == 39`), quantize-pack & scatter `[stage_r, stage_a]` into the shared paged slot!
+        # 5. On the last full-attention layer, quantize-pack & scatter `[stage_r, stage_a]` into the shared paged slot.
         if self._solokv_is_last_fa:
             _solokv_paged_pack_scatter_kernel[(num_tokens,)](
                 sr,
@@ -2267,7 +2271,7 @@ def _install_vllm_patches() -> None:
         q_gate, k_lin, v_lin = qkv.split([self.q_size * 2, self.kv_size, self.kv_size], dim=-1)
         q_raw, gate = torch.chunk(q_gate.view(n_rows, self.num_heads, self.head_dim * 2), 2, dim=-1)
 
-        # Post-norm, PRE-RoPE `q_pre` & `k_pre` (exact input space of calibrated `SoloKVCodec`!)
+        # Post-norm, pre-RoPE `q_pre` & `k_pre` (input space of calibrated `SoloKVCodec`)
         q_pre = self.q_norm(q_raw.contiguous())
         k_pre = self.k_norm(k_lin.view(n_rows, self.num_kv_heads, self.head_dim).contiguous())
         v_raw = v_lin.view(n_rows, self.num_kv_heads, self.head_dim).contiguous()
