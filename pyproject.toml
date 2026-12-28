@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "solokv"
+version = "0.2.0"
+description = "SoloKV: Cross-layer shared KV caching for modern LLMs — offline .safetensors conversion, standalone PyTorch/Triton runtime, and vLLM paged backend."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+authors = [
+  { name = "SoloKV Contributors", email = "solokv.ai@outlook.com" }
+]
+keywords = ["llm", "kv-cache", "qwen4", "vllm", "inference", "triton", "moe", "vram"]
+dependencies = [
+  "torch>=2.3.0",
+  "transformers>=4.48.0",
+  "accelerate>=0.33.0",
+  "safetensors>=0.4.3",
+  "huggingface_hub>=0.25.0",
+  "tiktoken>=0.7.0",
+  "fastapi>=0.111.0",
+  "uvicorn>=0.30.0",
+  "pydantic>=2.7.0",
+]
+
+[project.optional-dependencies]
+vllm = ["vllm>=0.36.0"]
+qwen4 = ["xgrammar>=0.1.0", "bitsandbytes>=0.45.0"]
+modelscope = ["modelscope>=1.18.0"]
+
+[project.scripts]
+solokv = "solokv.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Alexios-M/SoloKV"
+Repository = "https://github.com/Alexios-M/SoloKV"
+"Hugging Face" = "https://huggingface.co/solokv"
+ModelScope = "https://modelscope.cn/profile/MyagentGPT"
+
+[project.entry-points."vllm.general_plugins"]
+solokv = "solokv.vllm_plugin:activate_from_env"
+
+[tool.setuptools.packages.find]
+where = ["src"]

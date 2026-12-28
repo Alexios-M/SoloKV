@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 312" width="880" height="312" fill="none">
+  <rect x="0.5" y="0.5" width="879" height="311" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+  <line x1="452" y1="24" x2="452" y2="248" stroke="#F1F5F9" stroke-width="1.5"/>
+  <line x1="24" y1="262" x2="856" y2="262" stroke="#F1F5F9" stroke-width="1.5"/>
+
+  <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+    <!-- Left Panel: Single 32 GB Consumer GPU Capacity -->
+    <text x="28" y="36" font-size="13" font-weight="600" fill="#0F172A">Max KV Token Pool on a Single 32 GB GPU</text>
+    <text x="28" y="53" font-size="11" fill="#64748B">Qwen4-35B-A3B · vLLM 0.36 + 4-bit weights under a hard 32 GiB VRAM cap</text>
+
+    <!-- Row 1: Standard -->
+    <text x="28" y="96" font-size="12" font-weight="500" fill="#475569">Standard 10-Layer KV</text>
+    <rect x="174" y="84" width="14" height="18" rx="4" fill="#CBD5E1"/>
+    <text x="196" y="97" font-size="12" font-weight="600" fill="#475569">0.42M tok · 1 × 256K</text>
+
+    <!-- Row 2: SoloKV-INT4 20x -->
+    <text x="28" y="152" font-size="12" font-weight="600" fill="#0F172A">SoloKV-INT4 · 20×</text>
+    <rect x="174" y="140" width="128" height="18" rx="4" fill="#2563EB"/>
+    <text x="310" y="153" font-size="12" font-weight="600" fill="#1D4ED8">3.81M tok · 14 × 256K</text>
+
+    <!-- Row 3: SoloKV-Extreme 40x -->
+    <text x="28" y="208" font-size="12" font-weight="600" fill="#0F172A">SoloKV-Extreme · 40×</text>
+    <rect x="174" y="196" width="192" height="18" rx="4" fill="#1D4ED8"/>
+    <text x="374" y="209" font-size="12" font-weight="600" fill="#1E40AF">5.71M tok</text>
+    <text x="174" y="232" font-size="11" fill="#64748B">Sustains 16 × 256K streams concurrently inside 32 GiB VRAM</text>
+
+    <!-- Right Panel: Long-Context Retrieval & Distribution Fidelity -->
+    <text x="476" y="36" font-size="13" font-weight="600" fill="#0F172A">Retrieval &amp; Distribution Fidelity · Qwen4-35B-A3B</text>
+    <text x="476" y="53" font-size="11" fill="#64748B">Measured against unmodified Qwen4-35B-A3B-FP8 across 8K–256K context</text>
+
+    <!-- Metric 1: 8K-256K NIAH -->
+    <text x="476" y="92" font-size="12" font-weight="600" fill="#0F172A">8K–256K NIAH Retrieval</text>
+    <rect x="646" y="80" width="136" height="16" rx="4" fill="#2563EB"/>
+    <text x="790" y="92" font-size="12" font-weight="600" fill="#1D4ED8">100%</text>
+    <text x="476" y="109" font-size="11" fill="#64748B">25 / 25 cells passed across 5 lengths × 5 depths in both 10× and 20× tiers</text>
+
+    <!-- Metric 2: Top-5 Overlap -->
+    <text x="476" y="152" font-size="12" font-weight="600" fill="#0F172A">Top-5 Token Overlap</text>
+    <rect x="646" y="140" width="135" height="16" rx="4" fill="#2563EB"/>
+    <text x="790" y="152" font-size="12" font-weight="600" fill="#1D4ED8">99.5%</text>
+    <text x="476" y="169" font-size="11" fill="#64748B">99.3% in 5× · 99.2% in 10× · 99.5% in 20× · 98.9% in 40×</text>
+
+    <!-- Metric 3: Autoregressive PPL -->
+    <text x="476" y="212" font-size="12" font-weight="600" fill="#0F172A">Autoregressive Perplexity</text>
+    <text x="646" y="212" font-size="12" font-weight="600" fill="#1D4ED8">3.02 (10×) · 3.05 (20×)</text>
+    <text x="476" y="229" font-size="11" fill="#64748B">Official 10-layer KV baseline: 3.08 · Mean stepwise KL drift: 0.027 – 0.029</text>
+
+    <!-- Footer Metrics Strip -->
+    <text x="28" y="289" font-size="11.5" fill="#475569">
+      <tspan font-weight="600" fill="#0F172A">Shared KV Tiers:</tspan> 5× · 10× · 20× · 40×
+      <tspan dx="16" fill="#CBD5E1">|</tspan>
+      <tspan dx="16" font-weight="600" fill="#0F172A">vLLM + MTP Single-Stream:</tspan> 224 tok/s
+      <tspan dx="16" fill="#CBD5E1">|</tspan>
+      <tspan dx="16" font-weight="600" fill="#0F172A">32-Stream Batch Decode:</tspan> 1,475 tok/s
+      <tspan dx="16" fill="#CBD5E1">|</tspan>
+      <tspan dx="16" font-weight="600" fill="#0F172A">24 GB GPU Max Context:</tspan> 40K → 398K
+    </text>
+  </g>
+</svg>

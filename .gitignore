@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+*.log
+.env
+solokv_caches_tmp/
