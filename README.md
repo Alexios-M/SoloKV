@@ -53,7 +53,7 @@ SoloKV provides a modular cross-architecture library and serving runtime:
 
 ## News
 
-- **[2027-01] Flagship Adaptation · Qwen4-35B-A3B**: Released standalone shared-KV subspace weights alongside 1:1 pre-calibrated checkpoints for vLLM 0.36+ Dual-Path and MTP serving. Shrinks 1M-token KV cache from 20.00 GB down to **1.15 GB (20×) and 0.56 GB (40×)** across RTX 30 / 40 / 50, A100, L4, H100, and Blackwell GPUs, unlocking 256K+ context on a single 24 GB GPU and 16 × 256K concurrent streams on 32 GB.
+- **[2027-01] Flagship Native Release · Qwen4-35B-A3B**: Released standalone shared-KV weights alongside Official SoloKV Native Models for vLLM 0.36+ Dual-Path and MTP serving. Shrinks 1M-token KV cache from 20.00 GB down to **1.15 GB (20×) and 0.56 GB (40×)** across RTX 30 / 40 / 50, A100, L4, H100, and Blackwell GPUs, unlocking 256K+ context on a single 24 GB GPU and 16 × 256K concurrent streams on 32 GB.
 - **[2027-01] Paper & General Library · DELOS & SoloKV v0.2**: Released the DELOS preprint alongside the general `solokv fit` and `solokv bench` frozen-backbone extraction and calibration pipeline.
 
 ---
@@ -89,7 +89,7 @@ docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/huggingface:/root/.cac
 # Zero weight redownload: applies matching shared-KV projections (~65 MB) in memory; stop anytime to restore original weights
 solokv serve /path/to/your/local/Qwen4-35B-A3B --mtp
 
-# Option B — Pull 1:1 Pre-Calibrated Checkpoints (downloads base weights on first run, cached locally thereafter):
+# Option B — Pull Official SoloKV Native Models (built-in shared KV cache, ready to run out of the box):
 solokv serve Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB single GPU · 20x tier · full-VRAM 256K+
 solokv serve Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB single GPU · 40x tier · pure-VRAM 256K
 solokv serve Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ workstation GPU · 10x + Native MTP
@@ -138,17 +138,17 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 
 ## Flagship Release · Qwen4-35B-A3B
 
-On Qwen4-35B-A3B, SoloKV merges all 10 attention KV caches into one shared KV cache. Both standalone `SoloKV-Caches` subspace weights and 1:1 pre-calibrated checkpoints are hosted on Hugging Face and ModelScope.
+On Qwen4-35B-A3B, SoloKV merges all 10 attention KV caches into one shared KV cache. Both standalone `SoloKV-Caches` weights and Official SoloKV Native Models are hosted on Hugging Face and ModelScope.
 
-| Repository | Upstream Base Weights | Size | Recommended Setup | Default Tier | Links |
+| Repository | Base Weights | Size | Recommended Setup | Default Tier | Links |
 | :--- | :--- | :---: | :--- | :---: | :---: |
 | **`Qwen4-35B-A3B-SoloKV-Caches`** | Any same-lineage Qwen4-35B-A3B | 226 MB (~65 MB/tier) | Zero-redownload load onto local BF16, FP8, INT8, 4-bit, or FP8-KV weights | 10× / 20× | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) |
-| **`Qwen4-35B-A3B-SoloKV-INT4`** | `Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16` | 35.3 GiB | 24–32 GB single consumer GPU (or 12–16 GB GPU + >=48 GB RAM offload) | 20× INT4 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) |
+| **`Qwen4-35B-A3B-SoloKV-INT4`** | Qwen4-35B-A3B 4-bit AWQ | 35.3 GiB | 24–32 GB single consumer GPU (or 12–16 GB GPU + >=48 GB RAM offload) | 20× INT4 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) |
 | **`Qwen4-35B-A3B-SoloKV-FP8`** | `Qwen/Qwen4-35B-A3B-FP8` | 56.3 GiB | 36–48 GB+ with host-RAM PLE, or 80 GB+ full VRAM | 10× FP8 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-FP8) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8) |
 | **`Qwen4-35B-A3B-SoloKV-BF16`** | `Qwen/Qwen4-35B-A3B` | 106.1 GiB | 80 GB+ workstation or server GPU | 10× FP8 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-BF16) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-BF16) |
 
-- **In-Place Subspace Weights (`SoloKV-Caches`)**: Checkpoints quantized from the same pretrained base share the attention activation subspace. SoloKV intercepts pre-cache attention activations right after `qkv_proj` and replaces per-layer KV storage directly, working out of the box on existing local BF16, FP8, INT8, AWQ / GPTQ 4-bit, and pre-quantized FP8-KV checkpoints without modifying files on disk.
-- **1:1 Pre-Calibrated Checkpoints (`SoloKV-INT4`, `FP8`, `BF16`)**: Provided for one-step download convenience, pairing unmodified upstream base checkpoints with four `solokv_caches/` tiers calibrated directly against the corresponding weight distribution.
+- **In-Place Shared-KV Weights (`SoloKV-Caches`)**: Checkpoints quantized from the same pretrained base share the attention activation subspace. SoloKV intercepts pre-cache attention activations right after `qkv_proj` and replaces per-layer KV storage directly, working out of the box on existing local BF16, FP8, INT8, AWQ / GPTQ 4-bit, and pre-quantized FP8-KV checkpoints without modifying files on disk.
+- **Official SoloKV Native Models (`SoloKV-INT4`, `FP8`, `BF16`)**: Recommended for fresh downloads — ready-to-run models with built-in four-tier `solokv_caches/` tuned directly on the corresponding base weights for out-of-the-box accuracy and throughput.
 
 ---
 
@@ -208,7 +208,7 @@ Single-slot cross-layer shared KV caching is naturally suited to modern hybrid a
 | **Sparse & Latent Hybrid Attention** | GLM-5 series, DeepSeek series | Open for latent-adapter PRs | Community runtime PRs welcome |
 | **Standard Full-Attention** | Llama, Mistral, Gemma, Qwen3 dense | Supported (multi-slot extensible) | PyTorch / Triton `SoloKVEngine` |
 
-Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged or tensor-parallel runtime integrations across vLLM, SGLang, and llama.cpp. More pre-calibrated model adaptations are in active preparation.
+Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged or tensor-parallel runtime integrations across vLLM, SGLang, and llama.cpp. More Official SoloKV Native Models are in active preparation.
 
 For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com).
 

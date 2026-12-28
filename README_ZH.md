@@ -53,7 +53,7 @@
 
 ## 最新动态
 
-- **[2027-01] 首发旗舰适配 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 投影权重与 1:1 预校准即用权重，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
+- **[2027-01] 首发官方原生模型 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 权重与 SoloKV 官方原生模型，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
 - **[2027-01] 论文与通用库发布 · DELOS & SoloKV v0.2**：公开 DELOS 论文预印本，开源 `solokv fit` 与 `solokv bench` 冻结主干离线提取校准管线。
 
 ---
@@ -89,7 +89,7 @@ docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/modelscope:/root/.cach
 # 免重下几十 G 权重：自动拉取约 65 MB 匹配投影在内存中替换 KV 缓存层，停止服务即 100% 恢复原模型
 solokv serve /你的本地模型路径 --mtp
 
-# 方式 B — 拉取 1:1 预校准即用权重（首次启动自动下载主干权重并缓存至本地，后续秒起）：
+# 方式 B — 直接拉取 SoloKV 官方原生模型（内置单槽共享缓存，开箱即达最佳精度）：
 solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB 单卡 · 20x 档纯显存 256K+
 solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB 单卡 · 40x 档纯显存直上 256K
 solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ 工作站显卡 · 10x + 原生 MTP
@@ -138,17 +138,17 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 
 ## 首发旗舰适配 · Qwen4-35B-A3B
 
-在 Qwen4-35B-A3B 上，SoloKV 将全部 10 层注意力 KV 缓存归并进唯一一份共享 KV 缓存槽。独立跨层共享投影权重与 1:1 预校准即用权重均已同步托管至魔搭社区与 Hugging Face。
+在 Qwen4-35B-A3B 上，SoloKV 将全部 10 层注意力 KV 缓存归并进唯一一份共享 KV 缓存槽。独立共享权重与 SoloKV 官方原生模型均已同步托管至魔搭社区与 Hugging Face。
 
-| 仓库名称 | 上游主干底座 | 下载体积 | 推荐部署环境 | 默认档位 | 仓库地址 |
+| 仓库名称 | 主干权重 | 下载体积 | 推荐部署环境 | 默认档位 | 仓库地址 |
 | :--- | :--- | :---: | :--- | :---: | :---: |
 | **`Qwen4-35B-A3B-SoloKV-Caches`** | 任意同源 Qwen4-35B-A3B | 226 MB（单档 ~65 MB） | 免重下直接加载至本地 BF16、FP8、INT8、4-bit 或带 KV 量化权重 | 10× / 20× | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) |
-| **`Qwen4-35B-A3B-SoloKV-INT4`** | `Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16` | 35.3 GiB | 24–32 GB 单张消费级显卡（或 12–16 GB 显卡 + >=48 GB 内存混合卸载） | 20× INT4 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) |
+| **`Qwen4-35B-A3B-SoloKV-INT4`** | Qwen4-35B-A3B 4-bit AWQ | 35.3 GiB | 24–32 GB 单张消费级显卡（或 12–16 GB 显卡 + >=48 GB 内存混合卸载） | 20× INT4 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) |
 | **`Qwen4-35B-A3B-SoloKV-FP8`** | `Qwen/Qwen4-35B-A3B-FP8` | 56.3 GiB | 36–48 GB+ 内存卸载 PLE，或 80 GB+ 全显存运行 | 10× FP8 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-FP8) |
 | **`Qwen4-35B-A3B-SoloKV-BF16`** | `Qwen/Qwen4-35B-A3B` | 106.1 GiB | 80 GB+ 单卡工作站与服务器 | 10× FP8 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-BF16) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-BF16) |
 
-- **原位加载共享投影（`SoloKV-Caches`）**：未经重度微调的同源量化模型共享一致的注意力激活子空间。SoloKV 在 `qkv_proj` 输出后直接接管并替换逐层 KV 缓冲池，无论是 BF16、FP8、INT8、AWQ / GPTQ 4-bit 还是自带 KV 量化的本地模型均可直接叠加生效，不修改原目录任何文件。
-- **1:1 预校准即用权重（`SoloKV-INT4`、`FP8`、`BF16`）**：为方便新用户一步下载到位，直接将未修改的上游底座权重与对应分布一对一校准好的四档 `solokv_caches/` 整合发布（上游模型致谢详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+- **原位加载共享权重（`SoloKV-Caches`）**：未经重度微调的同源量化模型共享一致的注意力激活子空间。SoloKV 在 `qkv_proj` 输出后直接接管并替换逐层 KV 缓冲池，无论是 BF16、FP8、INT8、AWQ / GPTQ 4-bit 还是自带 KV 量化的本地模型均可直接叠加生效，不修改原目录任何文件。
+- **SoloKV 官方原生模型（`SoloKV-INT4`、`FP8`、`BF16`）**：推荐首次下载时直接选用，内置调校好的四档 `solokv_caches/` 单槽共享结构，一行命令开箱即达最佳精度与吞吐（上游模型致谢详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
 ---
 
@@ -208,7 +208,7 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 | **稀疏与潜空间混合注意力** | GLM-5 系列、DeepSeek 系列 | 开放潜空间子空间接口 PR | 欢迎社区共建算子接入 |
 | **标准深层全注意力模型** | Llama、Mistral、Gemma、Qwen3 稠密系列 | 已支持（可扩展多槽分组共享） | PyTorch / Triton `SoloKVEngine` |
 
-更多主流开源模型的预校准适配权重正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 预校准适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp 的分页与多卡并行后端集成。
+更多主流开源模型的 SoloKV 官方原生版本正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 共享权重适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp 的分页与多卡并行后端集成。
 
 如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。
 
