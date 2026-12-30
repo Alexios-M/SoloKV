@@ -2,7 +2,7 @@
 
 This document details the throughput, single-GPU capacity, long-context retrieval, and autoregressive distribution fidelity measurements for **SoloKV** on Qwen4-35B-A3B, evaluated with frozen base weights across vLLM 0.36.0 and step-by-step `S=1` teacher-student verification.
 
-For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.PENDING](https://doi.org/10.5281/zenodo.PENDING)).
+For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)).
 
 ---
 
@@ -58,7 +58,7 @@ Evaluated with `enable_prefix_caching=False` across 8,192, 32,768, 65,536, 131,0
 
 ## 3. Consumer 24.0 GiB & 32.0 GiB Hard-Capped GPU Capacity
 
-Evaluated under strict GPU memory ceilings using 4-bit AWQ-W4A16 weights (`Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16`), compatible across NVIDIA Ampere (`sm_80+`), Ada, Hopper, and Blackwell GPUs (SoloKV's bit-exact IEEE-754 RNE software FP8 automatically activates on `sm_80..86` cards such as RTX 3090 and A100):
+Evaluated under strict GPU memory ceilings using 4-bit AWQ-W4A16 weights (`Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16`), compatible across NVIDIA Ampere (`sm_80+`), Ada, Hopper, and Blackwell GPUs (SoloKV's bit-exact IEEE-754 RNE software FP8 automatically activates on `sm_80..86` cards such as RTX 3090 and A100). Note that SoloKV compresses the 10 full/sparse attention KV caches (`20,480 B → 1,180 B / 576 B` per token, `20× / 40×` attention KV tiers) while leaving Qwen4's lightweight `QSAIndexer` keys and 30 `GatedDeltaNet` recurrent state buffers untouched — expanding the end-to-end vLLM hybrid token pool on 32 GiB from `0.42M` to `3.81M–5.71M` tokens (`9.1×–13.6×`):
 
 | Hard VRAM Cap | KV Configuration | Max Resident KV Tokens | 256K Capacity Multiple | Verified Concurrent Resident Workload |
 | :---: | :--- | :---: | :---: | :--- |
@@ -73,7 +73,7 @@ Evaluated under strict GPU memory ceilings using 4-bit AWQ-W4A16 weights (`Moham
 
 ## 4. Autoregressive `S=1` Teacher-Student Fidelity & Storage Layout
 
-Measured over 1,024 step-by-step `S=1` decode tokens conditioned on a 1,024-token prefix against the unmodified `Qwen/Qwen4-35B-A3B-FP8` teacher. Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and half-width 4-bit shared KV representations; exact per-token byte counts include group-64 scales and higher-precision rotary channels:
+Measured over 1,024 step-by-step `S=1` decode tokens conditioned on a 1,024-token prefix against the unmodified `Qwen/Qwen4-35B-A3B-FP8` teacher. Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and half-width 4-bit shared KV representations; exact per-token byte counts include group-64 scales and higher-precision rotary channels. `Top-5 Overlap` denotes teacher Top-1 token containment within the student's Top-5 logits (`P(arg max p_teacher ∈ Top-5(p_student))`):
 
 | Tier | Tier Class | Raw Bytes / Token | 16B-Aligned vLLM Row | Autoregressive PPL | Mean Stepwise KLD | Top-1 Agreement | Top-5 Overlap |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

@@ -1,30 +1,30 @@
 #!/usr/bin/env bash
+# SoloKV Linux / WSL2 installer: uv venv at ~/.solokv-venv + solokv[vllm] (+ modelscope).
+#   ./install.sh            (from a clone: installs this checkout)
+#   SOLOKV_MIRROR=cn ./install.sh
 set -euo pipefail
-echo "=== Installing SoloKV (Cross-Layer Shared KV Caching Library & Runtime) ==="
+echo "=== Installing SoloKV (shared KV cache for vLLM) ==="
 
-if [ ! -f "./pyproject.toml" ]; then
-  echo "Please run ./install.sh from the cloned SoloKV repository root (where pyproject.toml is located)."
-  exit 1
-fi
+INDEX=()
+[ "${SOLOKV_MIRROR:-}" = "cn" ] && INDEX=(--index-url "https://mirrors.aliyun.com/pypi/simple/")
+SPEC="solokv[vllm,modelscope]"
+[ -f "./pyproject.toml" ] && SPEC=".[vllm,modelscope]"
 
-PY_BIN="python3"
-if [ -z "${VIRTUAL_ENV:-}" ] && [ -z "${CONDA_PREFIX:-}" ]; then
-  if ! python3 -m pip install --dry-run pip >/dev/null 2>&1; then
-    VENV_DIR="${HOME}/.solokv-venv"
-    echo "[SoloKV] PEP 668 externally-managed system Python detected; creating virtual environment at ${VENV_DIR} ..."
-    python3 -m venv "${VENV_DIR}"
-    PY_BIN="${VENV_DIR}/bin/python"
-  fi
+export PATH="$HOME/.local/bin:$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+  export PATH="$HOME/.local/bin:$PATH"
 fi
-
-"${PY_BIN}" -m pip install --upgrade pip
-if ! "${PY_BIN}" -m pip install -e ".[vllm,modelscope]"; then
-  echo "[SoloKV] Prebuilt vLLM wheel unavailable on this platform; installing standalone PyTorch/Triton library + ModelScope support..."
-  "${PY_BIN}" -m pip install -e ".[modelscope]"
-fi
+VENV="${HOME}/.solokv-venv"
+[ -x "${VENV}/bin/python" ] || uv venv "${VENV}" --python 3.12
+uv pip install --python "${VENV}/bin/python" "${INDEX[@]}" "${SPEC}"
+"${VENV}/bin/python" -c "import torch, vllm; assert torch.cuda.is_available(), 'CUDA not available'; print('[SoloKV] torch', torch.__version__, '| vLLM', vllm.__version__)"
 
 echo ""
-if [ "${PY_BIN}" != "python3" ]; then
-  echo "[SoloKV Installed in ${HOME}/.solokv-venv] Activate via: source ~/.solokv-venv/bin/activate"
+if [ "${SOLOKV_MIRROR:-}" = "cn" ]; then
+  echo "[SoloKV Ready] ${VENV}/bin/solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --dry-run"
+  echo "  (or plain: VLLM_USE_MODELSCOPE=true vllm serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --language-model-only --gpu-memory-utilization 0.95)"
+else
+  echo "[SoloKV Ready] ${VENV}/bin/solokv serve solokv/Qwen4-35B-A3B-SoloKV-INT4 --dry-run"
+  echo "  (or plain: vllm serve solokv/Qwen4-35B-A3B-SoloKV-INT4 --language-model-only --gpu-memory-utilization 0.95)"
 fi
-echo "[SoloKV Ready] Run 'solokv --help' or 'solokv serve <model> --mtp' to start."

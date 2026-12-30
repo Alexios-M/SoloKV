@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="https://doi.org/10.5281/zenodo.PENDING"><img src="https://img.shields.io/badge/Paper-DELOS-1f2937?style=flat-square" alt="Paper"></a>
+  <a href="https://doi.org/10.5281/zenodo.25782297"><img src="https://img.shields.io/badge/Paper-DELOS-1f2937?style=flat-square" alt="Paper"></a>
   <a href="https://modelscope.cn/profile/MyagentGPT"><img src="https://img.shields.io/badge/ModelScope-MyagentGPT-4f46e5?style=flat-square" alt="ModelScope"></a>
   <a href="https://huggingface.co/solokv"><img src="https://img.shields.io/badge/Hugging%20Face-solokv-f59e0b?style=flat-square" alt="Hugging Face"></a>
   <a href="https://github.com/vllm-project/vllm"><img src="https://img.shields.io/badge/vLLM-%E2%89%A5%200.36-2563eb?style=flat-square" alt="vLLM"></a>
@@ -33,7 +33,7 @@
 
 ## 项目概览
 
-**SoloKV** 是论文 ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***（预印本编号：[DOI: 10.5281/zenodo.PENDING](https://doi.org/10.5281/zenodo.PENDING)）的官方开源通用缓存库与推理运行时。在不修改原模型主干权重的前提下，SoloKV 从冻结的预训练模型中离线提取轻量化 `.safetensors` 跨层子空间投影，在推理阶段将整个模型的多层注意力 KV 缓存归并至唯一一份共享 KV 缓存槽运行。
+**SoloKV** 是论文 ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***（预印本编号：[DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)）的官方开源通用缓存库与推理运行时。**无需任何后训练改写权重、不做滑动窗口截断、无需分块多层缓冲**，SoloKV 在冻结的预训练模型上解耦各层 RoPE 位置相位与矩阵吸收内容投影，离线提取轻量化 `.safetensors` 跨层子空间权重，从第 1 个词元起即将全模型多层注意力 KV 归并至唯一一份全局单槽共享缓存，100% 完整保留全部历史上下文。
 
 <div align="center">
 <picture>
@@ -44,17 +44,17 @@
 
 本仓库提供跨架构模块化缓存库与推理运行时：
 
-- **通用离线共享 KV 提取（`solokv fit`）**：从冻结预训练权重中约两分钟内提取并校准 5× BF16、10× FP8、20× INT4 与 40× Extreme 四档 `.safetensors` 单槽投影权重，全程不改动原模型任何参数。
+- **通用离线共享 KV 提取（`solokv fit`）**：从冻结预训练权重中离线提取 5× BF16、10× FP8、20× INT4 与 40× Extreme 四档 `.safetensors` 单槽投影权重（闭式提取约 1–2 分钟，开启 `--calibrate` 轻量校准约 2–5 分钟），全程不改动原模型任何参数。
 - **零风险按需加载与即时复原**：可直接将轻量共享投影权重按需加载至本地现有模型运行，无需在磁盘上重复存储数十 GB 权重；停止服务即可 100% 恢复原模型原始逐层状态。
-- **支持双路径预填充与原生 MTP 的 vLLM 分页后端**：通过 `vllm.general_plugins` 标准入口点接入 vLLM 0.36+，无需编译定制 C++ 分支，集成在线 Softmax 预填充、矩阵吸收解码、自动前缀缓存、思考折叠与工具调用解析，兼容 NVIDIA Ampere、Ada、Hopper 与 Blackwell 架构显卡。
-- **PyTorch 与 Triton 独立运行时**：提供 `mount_solokv` 与 `solokv bench` 接口，便于新模型离线校准、分布保真度验证与通用跨架构推理。
+- **支持双路径预填充与原生 MTP 的 vLLM 零入侵插件**：通过 `vllm.general_plugins` 标准入口点接入 vLLM 0.36+，无需修改 vLLM 源码或编译定制 C++ 分支，集成在线 Softmax 预填充、矩阵吸收解码、自动前缀缓存与多词元投机解码，兼容 NVIDIA Ampere、Ada、Hopper 与 Blackwell 架构显卡。
+- **PyTorch 与 Triton 独立运行时**：提供 `mount_solokv` 与 `SoloKVEngine` 通用接口，便于新模型离线校准与跨架构实验。
 
 ---
 
 ## 最新动态
 
-- **[2027-01] 首发官方原生模型 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 权重与 SoloKV 官方原生模型，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
-- **[2027-01] 论文与通用库发布 · DELOS & SoloKV v0.2**：公开 DELOS 论文预印本，开源 `solokv fit` 与 `solokv bench` 冻结主干离线提取校准管线。
+- **[2026-12] 首发官方原生模型 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 权重与 SoloKV 官方原生模型，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
+- **[2026-12] 论文与通用库发布 · DELOS & SoloKV v0.2**：公开 DELOS 论文预印本，开源 `solokv fit` 冻结主干离线提取校准管线与标准 `vllm.general_plugins` 自动加载运行时。
 
 ---
 
@@ -63,76 +63,67 @@
 ### 1. 安装 · Linux 与 Windows
 
 ```bash
-# Linux 或 Windows WSL2（推荐在 Python >= 3.10 的 venv / conda 虚拟环境中执行）：
+# Linux 或 Windows WSL2（推荐在 Python >= 3.10 虚拟环境中执行）：
 pip install "solokv[vllm,modelscope]"
 
-# Windows 方式 1 — WSL2 直连（在 WSL2 内完成上方安装后，无需配置 Windows Python 即可在 PowerShell 一键拉起）：
-wsl -e bash -lc "solokv serve /mnt/e/models/Qwen4-35B-A3B --mtp"
-# 若在 Windows Python 中额外执行一次轻量安装（`pip install solokv`），也可直接在 PowerShell 运行 `solokv serve E:\models\...` 自动透传至 WSL2。
+# Windows 一键安装（PowerShell 中执行，自动配置 WSL2 环境并注册 solokv 命令）：
+irm https://raw.githubusercontent.com/Alexios-M/SoloKV/main/install.ps1 | iex
 
-# Windows 方式 2 — 纯原生 Windows Python 直跑（不装 WSL2）：
-# 先安装 SystemPanic/vllm-windows 预编译 wheel，再补齐运行依赖：
-pip install --no-deps solokv && pip install modelscope huggingface_hub safetensors fastapi uvicorn pydantic tiktoken
-
-# Windows / Linux 方式 3 — 官方 Docker 容器（容器内自动绑定 0.0.0.0:8000，宿主机直连即可）：
+# Docker 容器部署（容器内自动绑定 0.0.0.0:8000）：
 git clone https://github.com/Alexios-M/SoloKV.git && cd SoloKV
 docker build -t solokv .
 docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/modelscope:/root/.cache/modelscope solokv MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4
 ```
 
-### 2. 对号入座：一行命令启动服务
+### 2. 一行命令启动服务（原生 `vllm serve` 与 `solokv serve` 双入口）
 
-`solokv serve` 在 Qwen4 上会自动启用 vLLM 分页后端、自动匹配 10× 或 20× 压缩档位、默认开启自动前缀缓存、挂载思考折叠与工具调用解析器，并配置官方非贪心推荐采样参数：
+安装 `solokv` 后，**原生 `vllm serve` 会通过 `vllm.general_plugins` 自动发现并激活单槽共享缓存**；使用 `solokv serve` 还会自动检测当前机器的可用显存与内存，动态选择最优显存档位并打印对应的 `vllm serve` 命令：
 
 ```bash
-# 方式 A — 电脑里已有 Qwen4-35B-A3B 本地模型（BF16 / FP8 / INT8 / AWQ / 4-bit / 带 KV 量化版本均可）
-# 免重下几十 G 权重：自动拉取约 65 MB 匹配投影在内存中替换 KV 缓存层，停止服务即 100% 恢复原模型
-solokv serve /你的本地模型路径 --mtp
+# 方式 A — 直接启动 SoloKV 官方原生模型（首次下载推荐，内置四档单槽共享缓存）：
+solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4          # 24–32 GB 单卡（32 GB+ 可加 --mtp；24 GB 接显示器桌面可加 --offload）
+solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8 --mtp     # 48 GB+ 工作站显卡 · 10x + 原生 MTP
 
-# 方式 B — 直接拉取 SoloKV 官方原生模型（内置单槽共享缓存，开箱即达最佳精度）：
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB 单卡 · 20x 档纯显存 256K+
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB 单卡 · 40x 档纯显存直上 256K
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ 工作站显卡 · 10x + 原生 MTP
+# 或直接运行标准原生 vLLM 命令（自动激活 SoloKV，零源码侵入）：
+VLLM_USE_MODELSCOPE=true vllm serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --language-model-only --gpu-memory-utilization 0.95
 
-# 12 GB – 16 GB 显卡 + >=48–64 GB 系统内存混合卸载（通过 PCIe 流式卸载部分 MoE 权重，解码速度受总线带宽限制，适合本地长文验证）：
-solokv serve MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4 --max-len 65536
+# 方式 B1 — 已有本地 Qwen4-35B-A3B 权重：放进单份 ~65 MB 投影即改造，删文件即 100% 复原
+# 1) 仅下载单份 ~65 MB 投影到 <模型目录>/solokv_caches/（不改原权重与 config.json）：
+modelscope download --model MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches solokv_int4.safetensors \
+  --local_dir /你的本地模型路径/solokv_caches
+# 2) 用 solokv serve 或你原有的 vllm serve 命令直接启动（32 GB+ 可加 --mtp）：
+solokv serve /你的本地模型路径                              # 或原生: vllm serve /你的本地模型路径 --language-model-only --gpu-memory-utilization 0.95
+# 12 GB – 16 GB 显卡（+ >=48 GB 系统内存，流式卸载部分权重至内存，速度受 PCIe 带宽限制）：
+solokv serve /你的本地4bit模型路径 --offload --max-len 65536
+# 3) 随时 100% 恢复原模型 — 删除 solokv_caches 目录即可（或临时加 SOLOKV_DISABLE=1）：
+rm -rf /你的本地模型路径/solokv_caches
 
-# 服务运行期间，随时在另一终端直接流式对话（零额外显存占用）：
-solokv chat
+# 方式 B2 — 零改动按需挂接（同样支持已在本地缓存中的魔搭 / HF 仓库 ID，免重下几十 G 权重）：
+solokv serve /你的本地模型路径 --caches MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches
 
-# 提示：可随时通过 --tier 10x | 20x | 40x | 5x 手动切换压缩档位
+# 提示：可随时通过 --tier fp8 | int4 | extreme | bf16 手动指定档位，或加 --dry-run 仅查看显存规划
 ```
 
+- **权重格式兼容与 Windows WSL2 内存提示**：原生兼容 Hugging Face / vLLM 的 `.safetensors` 权重（`BF16`、`FP8`、`INT8`、`AWQ`、`GPTQ`、`compressed-tensors`）；`GGUF`（`llama.cpp` / `Ollama`）与 `bitsandbytes` NF4 暂无法由 vLLM Qwen4 MoE 后端直接加载（欢迎共建 `llama.cpp` / `SGLang` 适配）。若为重度微调衍生版，可用 `solokv fit --calibrate` 约 2–5 分钟（闭式约 1–2 分钟）重新提取匹配投影。Windows WSL2 默认仅分配宿主机 50% 内存，运行 `Qwen4-35B-A3B`（尤其 12–16 GB 开启 `--offload` 时）请在 `%UserProfile%\.wslconfig` 中设置 `[wsl2]` → `memory=48GB` 后执行 `wsl --shutdown`。
 - **前缀缓存默认开启**：全档位默认启用自动前缀缓存，命中率与原版模型一致；在 32 GB 单卡同时轮询 8 × 48K 多路编程会话时，回访命中率达 **99.3%**，响应延迟由 5.62 秒降至 0.22 秒。
-- **官方推荐采样兜底，全程自由可调**：当客户端请求未传采样字段时，服务端自动兜底采用 Qwen4 官方思考模式推荐值（`temperature=1.0`、`top_p=0.95`、`top_k=20`），避免误入贪心死循环，同时支持在任何客户端界面或通过 `--temperature`、`--top-p`、`--top-k` 自由覆盖。
-- **原生 `--mtp` 使用建议**：多词元投机解码在 1–8 路交互对话与编程 Agent 场景下可提速 40%–85%，推荐 24 GB 及以上显卡开启；16 路以上高并发批处理或 PCIe 内存卸载场景建议关闭。
+- **原生 `--mtp` 使用建议**：多词元投机解码在 1–8 路交互对话与编程 Agent 场景下可提速 40%–85%（约增加 2.1 GiB 草稿层显存；32 GB+ 显卡推荐开启，在 24 GB 紧张显存或 `--offload` 模式下 `solokv serve` 会自动关闭以防 OOM）。
 
 ### 3. 适配自定义微调权重与其他架构
 
-使用独立 PyTorch 与 Triton 管线即可为自微调权重或其他开源架构提取、校准并运行单槽共享 KV 权重（对非 Qwen4 架构，`solokv serve` 会自动路由至通用 `SoloKVEngine` 运行时）：
-
 ```bash
+pip install "solokv[fit]"
+
 # 从冻结模型离线提取并轻量校准 5x / 10x / 20x / 40x 四档 .safetensors 共享 KV 权重
 # 推荐通过 --corpus-jsonl your_texts.jsonl 传入多样化语料以获得最佳校准对齐度
 solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
-
-# 校验自回归困惑度 PPL、逐步 KL 散度、Top-1 / Top-5 重合率与长文本检索准确率
-solokv bench /path/to/your-model --cache-dir ./solokv_caches
 ```
 
 ### 4. 本地 Agent 与桌面客户端接入
 
-`solokv serve` 默认在 `http://127.0.0.1:8000` 同时提供支持思考框折叠与 `tool_calls` 的 OpenAI `/v1/chat/completions` 接口以及 Anthropic `/v1/messages` 接口。运行 `solokv connect` 可打印一键接入片段：
+服务默认在 `http://127.0.0.1:8000/v1` 暴露标准 OpenAI 兼容接口，可直接接入任意本地客户端与编程 Agent：
 
-- **桌面客户端（Cherry Studio、Open WebUI、Chatbox）**：接口类型选择 `OpenAI 兼容`，服务地址填 `http://127.0.0.1:8000/v1`，密钥填 `solokv`。
-- **本地编程 Agent（Claude Code、Cursor、Cline、OpenCode）**：
-  ```bash
-  # Linux / macOS
-  ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=solokv claude
-
-  # Windows PowerShell
-  $env:ANTHROPIC_BASE_URL="http://127.0.0.1:8000"; $env:ANTHROPIC_API_KEY="solokv"; claude
-  ```
+- **桌面客户端（Cherry Studio、Open WebUI、Chatbox）**：接口类型选择 `OpenAI 兼容`，Base URL 填 `http://127.0.0.1:8000/v1`，API Key 填 `solokv`。
+- **本地编程 Agent（OpenCode、Cline、Roo Code、Cursor）**：在模型提供商中选择 `OpenAI Compatible`，填入 `http://127.0.0.1:8000/v1` 与模型 ID 即可直接使用。
 
 ---
 
@@ -183,7 +174,7 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 
 <br>
 
-5×、10×、20×、40× 四档分别对应 16-bit、8-bit、4-bit 与半宽 4-bit 共享 KV 表示。每词元实际字节数已包含分组量化缩放因子与高精度旋转位置通道开销：
+5×、10×、20×、40× 四档分别对应 Qwen4 全部 10 层注意力 KV 的 16-bit、8-bit、4-bit 与半宽 4-bit 单槽共享表示（`20,480 B → 1,180 B / 576 B`，已含分组缩放因子与高精度旋转位置通道）。Qwen4 轻量的 `QSAIndexer` 索引键与 30 层 `GatedDeltaNet` 线性状态缓冲区保持原样，使 32 GiB 单卡端到端 vLLM 混合词元池从 `0.42M` 扩容至 `3.81M–5.71M`（`9.1×–13.6×`）。`Top-5 重合率` 指原模型 Top-1 预测词元落入 SoloKV Top-5 候选内的命中率：
 
 | 档位 | 压缩档位 | 每词元原始字节数 | 128K 常驻体积 | 1M 常驻体积 | 自回归 PPL | Top-1 一致率 | Top-5 重合率 | 逐步 KLD |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -219,13 +210,14 @@ solokv bench /path/to/your-model --cache-dir ./solokv_caches
 如果 SoloKV 对您的研究或工程应用有所帮助，欢迎引用我们的论文：
 
 ```bibtex
-@misc{delos2027,
-  title  = {DELOS: Depth-Independent KV Caching for Pretrained Language Models},
-  author = {The DELOS and SoloKV Authors},
-  year   = {2027},
-  doi    = {10.5281/zenodo.PENDING},
-  url    = {https://doi.org/10.5281/zenodo.PENDING},
-  note   = {Zenodo Preprint}
+@misc{ma2026delos,
+  title     = {DELOS: Depth-Independent KV Caching for Pretrained Language Models},
+  author    = {Ma, Alexios},
+  month     = dec,
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25782297},
+  url       = {https://doi.org/10.5281/zenodo.25782297}
 }
 ```
 

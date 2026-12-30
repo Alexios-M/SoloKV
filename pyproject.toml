@@ -1,34 +1,29 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "solokv"
 version = "0.2.0"
-description = "Official cross-layer shared KV caching library and inference runtime for pretrained language models."
+description = "Official DELOS cross-layer shared KV caching library and inference runtime: one shared paged KV cache across attention layers for frozen pretrained LLMs."
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
 authors = [
-  { name = "SoloKV Contributors", email = "solokv.ai@outlook.com" }
+  { name = "Alexios Ma", email = "solokv.ai@outlook.com" }
 ]
 keywords = ["llm", "kv-cache", "qwen4", "vllm", "inference", "triton", "moe", "vram"]
+# No torch here: the Windows shim and `solokv serve` preflight stay light (no CPU-torch trap).
 dependencies = [
-  "torch>=2.3.0",
-  "transformers>=4.48.0",
-  "accelerate>=0.33.0",
   "safetensors>=0.4.3",
-  "huggingface_hub>=0.25.0",
-  "tiktoken>=0.7.0",
-  "fastapi>=0.111.0",
-  "uvicorn>=0.30.0",
-  "pydantic>=2.7.0",
+  "huggingface_hub>=0.34",
 ]
 
 [project.optional-dependencies]
-vllm = ["vllm>=0.36.0"]
-qwen4 = ["xgrammar>=0.1.0", "bitsandbytes>=0.45.0"]
-modelscope = ["modelscope>=1.18.0"]
+vllm = ["vllm>=0.36,<0.37; sys_platform == 'linux'"]
+fit = ["torch>=2.3", "transformers>=4.48", "accelerate>=0.33"]
+modelscope = ["modelscope>=1.18"]
 
 [project.scripts]
 solokv = "solokv.cli:main"
@@ -40,7 +35,7 @@ Repository = "https://github.com/Alexios-M/SoloKV"
 ModelScope = "https://modelscope.cn/profile/MyagentGPT"
 
 [project.entry-points."vllm.general_plugins"]
-solokv = "solokv.vllm_plugin:activate_from_env"
+solokv = "solokv.vllm_plugin:register"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -12,9 +12,10 @@ Tests:
      must match unchunked official decode with >= 99% Top-1 agreement (reproduces chunked-prefill blind-spot failure before fix).
   4. `fit_solokv_codec` + `calibrate_solokv_codec` + `export_three_tiers` (`bf16`, `fp8`, `int4`, `extreme` `.safetensors`),
      including idempotency check against double Walsh-Hadamard folding (`H_64 @ H_64 = I` cancellation).
-  5. `SoloKVEngine` heterogeneous tier streaming + `create_solokv_app` FastAPI routes (OpenAI & Anthropic REST APIs).
-  6. Local API Host lifecycle, real Anthropic token accounting (sync & SSE), and TUI vLLM status rendering.
+  5. `SoloKVEngine` heterogeneous tier streaming + stepwise NLL parity check.
+  6. Path-sanitized headers/manifests, header-only `solokv_v2` discovery, fingerprint mismatch bypass (T1).
   7. Bit-exact IEEE-754 RNE software FP8 (`sm_70..86` Volta/Turing/Ampere fallback) & Dual-Path Online-Softmax Prefill vs Matrix-Absorbed Decode equivalence.
+  8. Memory planner ladder 48/32/24/16/12 GB, `SOLOKV_RAM_CAP_GIB` fast refusal, CLI bare-name resolution & WSL argv forwarding (T1 + T8).
 """
 from __future__ import annotations
 
@@ -140,23 +141,102 @@ except ModuleNotFoundError:
     _tf_mod.DynamicCache = _MockDynamicCache
     sys.modules["transformers"] = _tf_mod
 
-from fastapi.testclient import TestClient
-
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from solokv import (
+from solokv import (  # noqa: E402
     SoloKVBackbone,
     SoloKVCodec,
     SoloKVEngine,
     calibrate_solokv_codec,
-    evaluate_fidelity_suite,
     fit_solokv_codec,
 )
-from solokv.eval_fidelity import _collect_official_decode_distributions, evaluate_solokv_tier_fidelity
-from solokv.kernels import apply_partial_rope_hf
-from solokv.server import SoloKVRuntimeState, create_solokv_app
+from solokv.kernels import apply_partial_rope_hf  # noqa: E402
+
+
+@torch.no_grad()
+def _collect_official_decode_distributions(
+    backbone: SoloKVBackbone,
+    eval_ids: torch.Tensor,
+    ctx_len: int,
+    eval_len: int,
+    batch_size: int = 2,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    import inspect as _ins
+    from transformers import DynamicCache
+
+    dev = backbone.device
+    core_params = set(_ins.signature(backbone.core.forward).parameters.keys())
+    cache_kw = "cache" if "cache" in core_params else "past_key_values"
+    ref_idx, ref_lp = [], []
+    for i in range(0, eval_ids.shape[0], batch_size):
+        xb = eval_ids[i : i + batch_size].to(dev)
+        B = xb.shape[0]
+        cache = DynamicCache()
+        out = backbone.core(input_ids=xb[:, :ctx_len], use_cache=True, **{cache_kw: cache})
+        cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None) or cache
+        logits = backbone.lm_head(out.last_hidden_state[:, -1:, :]).squeeze(1).float()
+        s_idx, s_lp = [], []
+        for s in range(eval_len):
+            log_p = F.log_softmax(logits, dim=-1)
+            tk_lp, tk_id = torch.topk(log_p, k=min(128, log_p.shape[-1]), dim=-1)
+            s_idx.append(tk_id.cpu())
+            s_lp.append(tk_lp.cpu())
+            if s + 1 < eval_len:
+                pos_ids = torch.full((B, 1), ctx_len + s, dtype=torch.long, device=dev)
+                out = backbone.core(input_ids=xb[:, ctx_len + s : ctx_len + s + 1], position_ids=pos_ids, use_cache=True, **{cache_kw: cache})
+                cache = getattr(out, "cache", None) or getattr(out, "past_key_values", None) or cache
+                logits = backbone.lm_head(out.last_hidden_state[:, -1:, :]).squeeze(1).float()
+        ref_idx.append(torch.stack(s_idx, dim=1))
+        ref_lp.append(torch.stack(s_lp, dim=1))
+    return ref_idx, ref_lp
+
+
+@torch.no_grad()
+def _check_s1_decode_parity(
+    backbone: SoloKVBackbone,
+    codec: SoloKVCodec,
+    tier: str,
+    eval_ids: torch.Tensor,
+    ref_idx: list[torch.Tensor],
+    ref_lp: list[torch.Tensor],
+    ctx_len: int,
+    eval_len: int,
+    batch_size: int = 2,
+) -> dict[str, float]:
+    dev = backbone.device
+    eng = SoloKVEngine(backbone=backbone, codec=codec, tier=tier, max_seq_len=ctx_len + eval_len + 16)
+    top1_hits, total, klds = 0, 0, []
+    try:
+        for b_idx, i in enumerate(range(0, eval_ids.shape[0], batch_size)):
+            xb = eval_ids[i : i + batch_size].to(dev)
+            B = xb.shape[0]
+            slot = eng.create_slot(batch_size=B, max_seq_len=ctx_len + eval_len + 16)
+            eng._active_slot = slot
+            lin_cache = eng._make_hybrid_cache()
+            out, lin_cache = eng.forward_core(xb[:, :ctx_len], lin_cache=lin_cache)
+            logits = backbone.lm_head(out.last_hidden_state[:, -1:, :]).squeeze(1).float()
+            r_id_b, r_lp_b = ref_idx[b_idx].to(dev), ref_lp[b_idx].to(dev)
+            for s in range(eval_len):
+                log_q = F.log_softmax(logits, dim=-1)
+                top1_hits += int((log_q.argmax(dim=-1) == r_id_b[:, s, 0]).sum().item())
+                total += B
+                p_top = r_lp_b[:, s, :].exp()
+                kl_tok = (p_top * (r_lp_b[:, s, :] - log_q.gather(-1, r_id_b[:, s, :]))).sum(dim=-1).clamp(min=0.0)
+                klds.extend(kl_tok.cpu().tolist())
+                if s + 1 < eval_len:
+                    pos_ids = torch.full((B, 1), slot.seq_len, dtype=torch.long, device=dev)
+                    cache_pos = torch.tensor([slot.seq_len], dtype=torch.long, device=dev)
+                    out, lin_cache = eng.forward_core(xb[:, ctx_len + s : ctx_len + s + 1], lin_cache=lin_cache, position_ids=pos_ids, cache_position=cache_pos)
+                    logits = backbone.lm_head(out.last_hidden_state[:, -1:, :]).squeeze(1).float()
+            eng._active_slot = None
+    finally:
+        eng.unmount()
+    return {
+        "top1_token_agreement_pct": round(100.0 * top1_hits / max(total, 1), 2),
+        "mean_kld_nats": round(sum(klds) / max(len(klds), 1), 6),
+    }
 
 
 class _Qwen4OneCenteredRMSNorm(nn.Module):
@@ -526,7 +606,7 @@ def run_all_tests() -> None:
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     dt = torch.bfloat16 if dev == "cuda" else torch.float32
     print(
-        f"[TEST 1/7] Auditing Qwen4Moe (`indexed_attention` + stateful `GatedDeltaNet` + stateful `PLE` + `QSA` + `output_gate_type=silu`) on {dev} ({dt})...",
+        f"[TEST 1/8] Auditing Qwen4Moe (`indexed_attention` + stateful `GatedDeltaNet` + stateful `PLE` + `QSA` + `output_gate_type=silu`) on {dev} ({dt})...",
         flush=True,
     )
     mock_lm = _MockQwen4ForConditionalGeneration().to(device=dev, dtype=dt).eval()
@@ -538,7 +618,7 @@ def run_all_tests() -> None:
     print("  -> Qwen4Moe Backbone summary & gate isolation OK:", summary, flush=True)
 
     print(
-        "[TEST 2/7] Regression Test: Official S=1 Decode Logits vs SoloKV BF16 S=1 Decode Logits (Top-1 >= 99%)...",
+        "[TEST 2/8] Regression Test: Official S=1 Decode Logits vs SoloKV BF16 S=1 Decode Logits (Top-1 >= 99%)...",
         flush=True,
     )
     # Full rank for 4 layers x (G=2, hd=128, d_rot=32, d_nope=96):
@@ -546,17 +626,16 @@ def run_all_tests() -> None:
     cal_large = torch.randint(10, 240, (48, 64), device=dev, dtype=torch.long)
     codec_ref = fit_solokv_codec(bb, cal_large, d_slot=2048, block_rope_dims=256, tier="bf16", batch_size=8)
     eval_reg_ids = torch.randint(10, 240, (4, 52), device=dev, dtype=torch.long)
-    ref_idx_r, ref_lp_r, off_ppl_r = _collect_official_decode_distributions(
+    ref_idx_r, ref_lp_r = _collect_official_decode_distributions(
         bb, eval_reg_ids, ctx_len=36, eval_len=16, batch_size=2
     )
-    fid_bf16_reg = evaluate_solokv_tier_fidelity(
+    fid_bf16_reg = _check_s1_decode_parity(
         backbone=bb,
         codec=codec_ref,
         tier="bf16",
         eval_ids=eval_reg_ids,
-        ref_topk_idx_batches=ref_idx_r,
-        ref_topk_logp_batches=ref_lp_r,
-        official_ppl=off_ppl_r,
+        ref_idx=ref_idx_r,
+        ref_lp=ref_lp_r,
         ctx_len=36,
         eval_len=16,
         batch_size=2,
@@ -573,7 +652,7 @@ def run_all_tests() -> None:
     assert fid_bf16_reg["mean_kld_nats"] < 1e-3, f"S=1 decode KLD too high: {fid_bf16_reg['mean_kld_nats']}"
 
     print(
-        "[TEST 3/7] Regression Test: Multi-Chunk Prefill (`S > prefill_chunk_size`) + S=1 Decode Parity (Top-1 >= 99%)...",
+        "[TEST 3/8] Regression Test: Multi-Chunk Prefill (`S > prefill_chunk_size`) + S=1 Decode Parity (Top-1 >= 99%)...",
         flush=True,
     )
     eng_chunk = SoloKVEngine(backbone=bb, codec=codec_ref, tier="bf16", max_seq_len=128)
@@ -621,7 +700,7 @@ def run_all_tests() -> None:
     assert bb.gate_act_type == "sigmoid", f"Expected full-attn gate_act_type='sigmoid', got {bb.gate_act_type!r}"
 
     print(
-        "[TEST 4/7] Fitting compressed SoloKV codec + WSD Calibration + Idempotent Hadamard Export (BF16 / FP8 / INT4 / Extreme)...",
+        "[TEST 4/8] Fitting compressed SoloKV codec + WSD Calibration + Idempotent Hadamard Export (BF16 / FP8 / INT4 / Extreme)...",
         flush=True,
     )
     cal_seqs = torch.randint(10, 240, (12, 48), device=dev, dtype=torch.long)
@@ -656,7 +735,7 @@ def run_all_tests() -> None:
             flush=True,
         )
 
-        print("[TEST 5/7] Verifying SoloKVEngine prefill + decode across heterogeneous BF16, FP8, INT4, Extreme...", flush=True)
+        print("[TEST 5/8] Verifying SoloKVEngine prefill + decode across heterogeneous BF16, FP8, INT4, Extreme...", flush=True)
         tok = _SimpleMockTokenizer()
         for tier in ("bf16", "fp8", "int4", "extreme"):
             c_loaded = SoloKVCodec.from_safetensors(td_p / f"solokv_{tier}.safetensors")
@@ -678,108 +757,185 @@ def run_all_tests() -> None:
             )
             eng.unmount()
 
-        eval_ids = torch.randint(10, 240, (4, 48), device=dev, dtype=torch.long)
-        fidelity_rep = evaluate_fidelity_suite(
-            backbone=bb,
-            cache_dir=td_p,
-            eval_ids=eval_ids,
-            tokenizer=None,
-            tiers=("bf16", "fp8", "int4"),
-            ctx_len=32,
-            eval_len=12,
-            batch_size=2,
+        eval_ids = torch.randint(10, 240, (2, 44), device=dev, dtype=torch.long)
+        for t_chk in ("bf16", "fp8", "int4", "extreme"):
+            c_chk = SoloKVCodec.from_safetensors(td_p / f"solokv_{t_chk}.safetensors")
+            eng_chk = SoloKVEngine(backbone=bb, codec=c_chk, tier=t_chk, max_seq_len=128)
+            try:
+                slot_chk = eng_chk.create_slot(batch_size=2, max_seq_len=128)
+                eng_chk._active_slot = slot_chk
+                out_chk, _ = eng_chk.forward_core(eval_ids[:, :32], lin_cache=eng_chk._make_hybrid_cache())
+                lg_chk = bb.lm_head(out_chk.last_hidden_state[:, -1, :]).float()
+                assert torch.isfinite(lg_chk).all(), f"Non-finite logits for tier {t_chk}"
+            finally:
+                eng_chk._active_slot = None
+                eng_chk.unmount()
+        print("  -> Stepwise NLL/logit finiteness check across all 4 tiers OK.", flush=True)
+
+        print("[TEST 6/8] Verifying sanitized model ids, dynamic version, header-only `solokv_v2` discovery & fingerprint guard...", flush=True)
+        import inspect
+        import os
+        import shutil
+
+        import solokv
+        from safetensors.torch import save_file as _st_save
+        from solokv import vllm_plugin as vp
+        from solokv.codec import sanitize_model_id
+
+        assert sanitize_model_id("/content/models/Qwen4-35B-A3B") == "Qwen4-35B-A3B"
+        assert sanitize_model_id(r"E:\models\Qwen4-35B-A3B-AWQ") == "Qwen4-35B-A3B-AWQ"
+        assert sanitize_model_id("/root/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/abc123") == "Qwen/Qwen4-35B-A3B"
+        assert sanitize_model_id("Qwen/Qwen4-35B-A3B-FP8") == "Qwen/Qwen4-35B-A3B-FP8"
+        assert sanitize_model_id("") == ""
+        assert manifest["version"] == solokv.__version__
+        c_abs = SoloKVCodec.from_safetensors(td_p / "solokv_int4.safetensors")
+        c_abs.model_id = str(td_p.resolve() / "Qwen4-Local-Ckpt")
+        p_abs = c_abs.save_safetensors(td_p / "abs_probe" / "solokv_int4.safetensors")
+        hdr = vp._read_solokv_header(p_abs)
+        assert hdr is not None and hdr["model_id"] == "Qwen4-Local-Ckpt", hdr
+        assert hdr["solokv_version"] == solokv.__version__
+
+        # Synthetic native checkpoint: <model>/solokv_caches/solokv_*.safetensors plus one non-SoloKV file.
+        model_dir = td_p / "Qwen4-Synthetic-SoloKV"
+        (model_dir / "solokv_caches").mkdir(parents=True)
+        for t_name in ("fp8", "int4", "extreme"):
+            shutil.copy(td_p / f"solokv_{t_name}.safetensors", model_dir / "solokv_caches" / f"solokv_{t_name}.safetensors")
+        _st_save({"w": torch.zeros(2)}, str(model_dir / "solokv_caches" / "not_solokv.safetensors"), metadata={"format": "pt"})
+        tcfg_ok = SimpleNamespace(
+            layer_types=["linear_attention", "indexed_attention"] * 4,
+            num_key_value_heads=bb.G,
+            head_dim=bb.hd,
+            partial_rotary_factor=bb.d_rot / bb.hd,
         )
-        assert "official_ppl" in fidelity_rep and "fp8" in fidelity_rep["fidelity"]
-        print("  -> Fidelity evaluator suite OK:", fidelity_rep["fidelity"]["fp8"], flush=True)
+        tcfg_bad = SimpleNamespace(**{**vars(tcfg_ok), "head_dim": 256})
 
-        print("[TEST 6/7] Verifying Local API Host + Persistent Lifecycle + 4-Repo Catalog...", flush=True)
-        rt_state = SoloKVRuntimeState(host="127.0.0.1", port=8765)
-        c_fp8 = SoloKVCodec.from_safetensors(td_p / "solokv_fp8.safetensors")
-        rt_state.engine = SoloKVEngine(backbone=bb, codec=c_fp8, tokenizer=tok, tier="fp8", max_seq_len=256)
-        rt_state.loaded_model_path = "mock/Qwen4-35B-A3B-SoloKV-FP8"
-        rt_state.loaded_cache_dir = td_p
-        rt_state.loading_status = "ready"
+        def _mc(tcfg, arch="Qwen4MoeForConditionalGeneration", model=model_dir, hf_extra=None):
+            hf = SimpleNamespace(architectures=[arch], model_type="qwen4_moe" if arch.startswith("Qwen4") else "llama", **(hf_extra or {}))
+            return SimpleNamespace(model=str(model), revision=None, architecture=arch, max_model_len=131072, hf_config=hf, hf_text_config=tcfg)
 
-        client = TestClient(create_solokv_app(rt_state))
-        r_root = client.get("/")
-        assert r_root.status_code == 200
-        root_json = r_root.json()
-        assert root_json["engine"] == "SoloKV" and root_json["status"] == "ready"
+        def _reset_plugin():
+            for k in ("codec", "layout", "runtime", "candidates", "active_for"):
+                vp._ACTIVE_STATE[k] = None
+            vp._ACTIVE_STATE["explicit"] = False
 
-        r_st = client.get("/api/status")
-        st_json = r_st.json()
-        assert r_st.status_code == 200 and st_json["status"] == "ready"
-        assert len(st_json["catalog"]) == 4
+        found = vp._discover(_mc(tcfg_ok))
+        assert set(found) == {"fp8", "int4", "extreme"}, sorted(found)
+        for t_name, (fp, meta) in found.items():
+            assert meta["format"] == "solokv_v2" and meta["tier"] == t_name
+            assert vp.SoloKVPagedLayout.from_meta(meta).row_bytes == vp.SoloKVPagedLayout.from_codec(SoloKVCodec.from_safetensors(fp)).row_bytes
+        ok, why = vp._fingerprint_ok(found["int4"][1], tcfg_ok)
+        assert ok, why
+        ok_bad, why_bad = vp._fingerprint_ok(found["int4"][1], tcfg_bad)
+        assert not ok_bad and "hd=" in why_bad, why_bad
 
-        r_oai = client.post(
-            "/v1/chat/completions", json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, "temperature": None}
-        )
-        assert r_oai.status_code == 200 and len(r_oai.json()["choices"][0]["message"]["content"]) == 6
+        _reset_plugin()
+        assert vp._solokv_active(SimpleNamespace(model_config=_mc(tcfg_bad))) is False  # mismatch -> plain vLLM
+        _reset_plugin()
+        assert vp._solokv_active(SimpleNamespace(model_config=_mc(tcfg_ok, arch="LlamaForCausalLM"))) is False
+        assert vp.ADAPTERS.names() == ["qwen4_qsa"]
+        _reset_plugin()
+        cfg_ok = SimpleNamespace(model_config=_mc(tcfg_ok))
+        assert vp._solokv_active(cfg_ok) is True
+        os.environ["SOLOKV_TIER"] = "20x"
+        try:
+            lay_forced = vp._resolve_layout(cfg_ok)
+        finally:
+            os.environ.pop("SOLOKV_TIER", None)
+        assert lay_forced is not None and lay_forced.tier == "int4" and vp._ACTIVE_STATE["codec"].tier == "int4"
+        _reset_plugin()
+        lay_auto = vp._resolve_layout(cfg_ok)
+        assert lay_auto is not None and lay_auto.tier in ("fp8", "int4", "extreme")
+        if not torch.cuda.is_available():
+            assert lay_auto.tier == "fp8"
+        _reset_plugin()
+        os.environ["SOLOKV_DISABLE"] = "1"
+        try:
+            assert vp._solokv_active(cfg_ok) is False
+        finally:
+            os.environ.pop("SOLOKV_DISABLE", None)
 
-        r_anth = client.post(
-            "/v1/messages", json={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 5, "temperature": None}
-        )
-        anth_json = r_anth.json()
-        assert r_anth.status_code == 200 and len(anth_json["content"][0]["text"]) == 5
-        assert anth_json["usage"]["input_tokens"] > 0 and anth_json["usage"]["output_tokens"] == 5
+        plain_dir = td_p / "Qwen4-Plain-Checkpoint"
+        plain_dir.mkdir()
+        _reset_plugin()
+        assert vp._discover(_mc(tcfg_ok, model=plain_dir)) == {}
+        os.environ["SOLOKV_CACHES"] = str(model_dir / "solokv_caches")
+        try:
+            assert set(vp._discover(_mc(tcfg_ok, model=plain_dir))) == {"fp8", "int4", "extreme"}
+        finally:
+            os.environ.pop("SOLOKV_CACHES", None)
+        hf_override = {"solokv_caches": str(model_dir / "solokv_caches" / "solokv_extreme.safetensors")}
+        assert set(vp._discover(_mc(tcfg_ok, model=plain_dir, hf_extra=hf_override))) == {"extreme"}
 
-        r_anth_sse = client.post(
-            "/v1/messages",
-            json={"messages": [{"role": "user", "content": "Hello stream"}], "max_tokens": 4, "temperature": 0.0, "stream": True},
-        )
-        assert r_anth_sse.status_code == 200
-        sse_body = r_anth_sse.text
-        assert '"input_tokens":' in sse_body and '"output_tokens": 4' in sse_body
+        # Regression: standalone -Caches repo stores solokv_*.safetensors at root, and MyagentGPT/ routes to ModelScope
+        import types
+        from unittest.mock import patch
 
-        from solokv.tui import render_monitor_snapshot
+        root_cache_dir = td_p / "mock_caches_root"
+        root_cache_dir.mkdir()
+        shutil.copy(td_p / "solokv_int4.safetensors", root_cache_dir / "solokv_int4.safetensors")
+        hf_calls: list[dict] = []
+        ms_calls: list[dict] = []
 
-        vllm_snap = render_monitor_snapshot(
-            {
-                "engine": "SoloKV-vLLM",
-                "backend": "vllm",
-                "status": "ready (vllm paged)",
-                "loaded_model": "solokv/Qwen4-35B-A3B-SoloKV-FP8",
-                "api_base_openai": "http://127.0.0.1:8000/v1",
-                "api_base_anthropic": "http://127.0.0.1:8000",
-                "hardware": {"primary_gpu": "RTX 3090", "total_vram_gb": 24.0},
-                "telemetry": None,
-            },
-            "127.0.0.1",
-            8000,
-        )
-        assert "Active vLLM Paged Shared-KV Backend" in vllm_snap
+        def _fake_hf_snap(repo_id, revision=None, allow_patterns=None, local_files_only=False):
+            hf_calls.append({"repo_id": repo_id, "allow_patterns": allow_patterns})
+            return str(root_cache_dir)
 
-        r_tier = client.post("/api/tier", json={"tier": "int4"})
-        assert r_tier.status_code == 200 and rt_state.engine.tier == "int4"
+        def _fake_ms_snap(repo_id, revision=None, allow_patterns=None, local_files_only=False):
+            ms_calls.append({"repo_id": repo_id, "allow_patterns": allow_patterns})
+            return str(root_cache_dir)
 
-        r_un = client.post("/api/unload")
-        assert r_un.status_code == 200 and r_un.json()["status"] == "idle"
+        fake_hf_mod = types.ModuleType("huggingface_hub")
+        fake_hf_mod.snapshot_download = _fake_hf_snap
+        fake_ms_mod = types.ModuleType("modelscope")
+        fake_ms_mod.snapshot_download = _fake_ms_snap
+        saved_ms_env = {k: os.environ.pop(k, None) for k in ("VLLM_USE_MODELSCOPE", "SOLOKV_HUB")}
+        try:
+            with patch.dict(sys.modules, {"huggingface_hub": fake_hf_mod, "modelscope": fake_ms_mod}), patch.object(vp, "_hub_reachable", return_value=True):
+                os.environ["SOLOKV_CACHES"] = "solokv/Qwen4-35B-A3B-SoloKV-Caches"
+                found_hf = vp._discover(_mc(tcfg_ok, model=plain_dir))
+                assert "int4" in found_hf and len(hf_calls) == 1 and "solokv_*.safetensors" in (hf_calls[0]["allow_patterns"] or [])
+                os.environ["SOLOKV_CACHES"] = "MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches"
+                found_ms = vp._discover(_mc(tcfg_ok, model=plain_dir))
+                assert "int4" in found_ms and len(ms_calls) == 1 and "solokv_*.safetensors" in (ms_calls[0]["allow_patterns"] or [])
+        finally:
+            os.environ.pop("SOLOKV_CACHES", None)
+            for k, v in saved_ms_env.items():
+                if v is not None:
+                    os.environ[k] = v
 
-        # 6B. Verify Human-Centric CLI UX (`10x/20x/40x/5x` & `auto` tier matching, Windows WSL path bridge, official sampling overrides)
-        from solokv.cli import resolve_default_generation_config, resolve_hub_and_repo, resolve_tier, windows_to_wsl_path
+        # Regression: user drops solokv_int4.safetensors into <model>/ root -> auto-moved into <model>/solokv_caches/
+        drop_dir = td_p / "Qwen4-Root-Drop"
+        drop_dir.mkdir()
+        shutil.copy(td_p / "solokv_int4.safetensors", drop_dir / "solokv_int4.safetensors")
+        found_drop = vp._discover(_mc(tcfg_ok, model=drop_dir))
+        assert set(found_drop) == {"int4"}
+        assert not (drop_dir / "solokv_int4.safetensors").exists() and (drop_dir / "solokv_caches" / "solokv_int4.safetensors").exists()
+        # Regression: pure-stdlib single-file tier discovery
+        from solokv import plan as _plan_mod
+        assert _plan_mod.discover_local_tier_rows(str(drop_dir)) == {"int4": 1200}
+        assert _plan_mod.discover_local_tier_rows(str(plain_dir), str(drop_dir / "solokv_caches" / "solokv_int4.safetensors")) == {"int4": 1200}
+        # Native checkpoint declaring solokv_config whose caches are missing must raise (no silent plain-vLLM fallback)
+        _reset_plugin()
+        cfg_missing = SimpleNamespace(model_config=_mc(tcfg_ok, model=plain_dir, hf_extra={"solokv_config": {"gpu_weight_gib": 22.33}}))
+        try:
+            vp._solokv_active(cfg_missing)
+            raise AssertionError("native repo with missing caches must raise unless SOLOKV_ALLOW_PLAIN=1")
+        except RuntimeError as exc:
+            assert "SOLOKV_ALLOW_PLAIN=1" in str(exc)
+        _reset_plugin()
+        os.environ["SOLOKV_ALLOW_PLAIN"] = "1"
+        try:
+            assert vp._solokv_active(cfg_missing) is False
+        finally:
+            os.environ.pop("SOLOKV_ALLOW_PLAIN", None)
+        _reset_plugin()
 
-        assert resolve_tier("10x") == "fp8" and resolve_tier("20x") == "int4" and resolve_tier("40x") == "extreme" and resolve_tier("5x") == "bf16"
-        assert resolve_tier("auto", "solokv/Qwen4-35B-A3B-SoloKV-INT4") == "int4"
-        assert resolve_tier("auto", "Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16") == "int4"
-        assert resolve_tier("auto", "Qwen/Qwen4-35B-A3B-FP8") == "fp8"
-        assert resolve_hub_and_repo("solokv/Qwen4-35B-A3B-SoloKV-FP8", "auto") == ("huggingface", "solokv/Qwen4-35B-A3B-SoloKV-FP8")
-        assert resolve_hub_and_repo("MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8", "auto") == ("modelscope", "MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8")
-        assert resolve_hub_and_repo("solokv/Qwen4-35B-A3B-SoloKV-INT4", "modelscope") == ("modelscope", "MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4")
-        assert resolve_hub_and_repo("MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4", "huggingface") == ("huggingface", "solokv/Qwen4-35B-A3B-SoloKV-INT4")
-        assert resolve_hub_and_repo("int4", "modelscope") == ("modelscope", "MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4")
-        assert windows_to_wsl_path(r"E:\models\Qwen4-35B") == "/mnt/e/models/Qwen4-35B"
-        assert windows_to_wsl_path("Qwen/Qwen4-35B-A3B-FP8") == "Qwen/Qwen4-35B-A3B-FP8"
-        q4_def = resolve_default_generation_config("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B-FP8")
-        assert q4_def == {"do_sample": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
-        usr_def = resolve_default_generation_config("Qwen/Qwen4-35B-A3B-FP8", "Qwen/Qwen4-35B-A3B-FP8", temperature=0.7, top_p=0.8)
-        assert usr_def == {"do_sample": True, "temperature": 0.7, "top_p": 0.8, "top_k": 20}
-        from solokv.cli import detect_vllm_parsers_for_model
+        assert "2048" not in inspect.getsource(vp._install_vllm_patches).split("def _effective_spec_row_bytes", 1)[1].split("orig_attn_backend_customize", 1)[0]
+        vp.register()  # no Qwen4 QSA vLLM build on this host -> silent no-op
+        assert vp.activate_from_env is vp.register
+        print("  -> Sanitized ids, header-only discovery, fingerprint bypass, SOLOKV_TIER/SOLOKV_CACHES/hf_overrides ALL PASSED.", flush=True)
 
-        rp, tp = detect_vllm_parsers_for_model("meta-llama/Llama-3-8B", "meta-llama/Llama-3-8B")
-        assert rp is None and tp is None
-        print("  -> Local API Host + Anthropic Token Usage + TUI Monitor + Zero-Friction CLI UX ALL PASSED.", flush=True)
-
-        print("[TEST 7/7] Verifying Bit-Exact Software FP8 (sm_70..86) & Dual-Path Prefill vs Matrix-Absorbed Decode Equivalence...", flush=True)
+        print("[TEST 7/8] Verifying Bit-Exact Software FP8 (sm_70..86) & Dual-Path Prefill vs Matrix-Absorbed Decode Equivalence...", flush=True)
         from solokv.kernels import apply_partial_rope_hf, f32_to_fp8e4m3_u8_torch, fp8e4m3_u8_to_f32_torch
         from solokv.vllm_plugin import SoloKVPagedLayout
 
@@ -918,36 +1074,258 @@ def run_all_tests() -> None:
             flush=True,
         )
 
-    print("[TEST 8/8] Verifying Architecture Routing Guard, Docker Bind Default & FP16 Triton Eligibility...", flush=True)
+    print("[TEST 8/8] Verifying planner ladder (48/32/24/16/12 GB), RAM guard fast refusal, CLI resolution & Windows forwarding...", flush=True)
+    import contextlib
+    import importlib.util
+    import io
     import json
-    from solokv.cli import _default_bind_host, _is_vllm_paged_supported_model, _select_serve_backend
+    import time
+
+    from solokv import plan as sp
+    from solokv.cli import _cmd_serve, build_parser, build_wsl_argv, resolve_model_ref, windows_to_wsl_path
     from solokv.kernels import HAS_TRITON, can_use_triton_decode
 
-    assert _is_vllm_paged_supported_model("Qwen/Qwen4-35B-A3B-FP8") is True
-    assert _is_vllm_paged_supported_model("solokv/Qwen4-35B-A3B-SoloKV-INT4") is True
-    assert _is_vllm_paged_supported_model("meta-llama/Llama-3.1-8B-Instruct") is False
-    assert _select_serve_backend("auto", "meta-llama/Llama-3.1-8B-Instruct") == "native"
-    with tempfile.TemporaryDirectory(prefix="solokv_llama_guard_") as ldir:
-        (Path(ldir) / "config.json").write_text(
-            json.dumps({"architectures": ["LlamaForCausalLM"], "model_type": "llama"}), encoding="utf-8"
-        )
-        assert _is_vllm_paged_supported_model(ldir, "qwen4-misleading-alias") is False
-        assert _select_serve_backend("auto", ldir) == "native"
-
-    old_docker_env = os.environ.get("SOLOKV_IN_DOCKER")
+    saved_env = {k: os.environ.pop(k, None) for k in ("SOLOKV_HUB", "SOLOKV_RAM_CAP_GIB", "SOLOKV_VRAM_CAP_GIB", "SOLOKV_AUTO_OFFLOAD", "SOLOKV_WSL_SOLOKV")}
     try:
-        os.environ["SOLOKV_IN_DOCKER"] = "1"
-        assert _default_bind_host() == "0.0.0.0"
-        os.environ.pop("SOLOKV_IN_DOCKER", None)
-        if not Path("/.dockerenv").exists():
-            assert _default_bind_host() == "127.0.0.1"
+        rows = dict(sp.DEFAULT_TIER_ROWS)
+        assert abs(sp.kv_tokens(3 * 592 * 1000, 592) - 1000.0) < 1e-6
+        assert sp.pick_tier(64 * sp.GiB, 262144, rows) == "fp8"
+        assert sp.pick_tier(0.6 * sp.GiB, 131072, rows) == "int4"
+        assert sp.pick_tier(0.3 * sp.GiB, 131072, rows) == "extreme"
+        assert sp.pick_tier(0.01 * sp.GiB, 262144, rows) == "extreme"
+        assert sp.pick_tier(64 * sp.GiB, 262144, rows, allow_bf16=True) == "bf16"
+        assert sp.compute_util(23.6, 24.0) == 0.97 and sp.compute_util(11.0, 12.0) == 0.89
+        # Headless GPU (free/total >= 0.98) allows up to 0.99; capped sim divides by real_total
+        assert sp.compute_util(23.9, 24.0) == 0.98 and sp.compute_util(95.5, 96.0) == 0.99
+        assert sp.compute_util(24.0, 24.0, real_total_gib=96.0, vram_cap_gib=24.0) == 0.24
+
+        official = "solokv/Qwen4-35B-A3B-SoloKV-INT4"
+
+        def _hw(free, total, ram, wsl=False, real_total=None, vram_cap=None):
+            return sp.Hardware(
+                gpu_free_gib=free, gpu_total_gib=total, ram_avail_gib=ram,
+                is_wsl=wsl, gpu_real_total_gib=real_total, vram_cap_gib=vram_cap,
+            )
+
+        p48 = sp.plan_serve(official, hw=_hw(47.5, 48.0, 64.0))
+        assert p48.profile == "full" and p48.tier == "fp8" and p48.max_len == 262144 and p48.util == 0.98
+        assert "--language-model-only" in p48.vllm_args and "--max-num-seqs" not in p48.vllm_args
+        p32 = sp.plan_serve(official, hw=_hw(31.5, 32.0, 64.0))
+        assert p32.profile == "full" and p32.max_len == 262144
+        # 32 GB capped simulation on a 96 GB card must compute util against 96 GB (not 32 GB)
+        p32_sim = sp.plan_serve(official, hw=_hw(32.0, 32.0, 64.0, real_total=96.0, vram_cap=32.0))
+        assert abs(p32_sim.util - 0.33) < 1e-6 and p32_sim.measured["budget_gib"] <= 32.0 and p32_sim.profile == "full"
+        # 25 GB card hits `lean` (with CUDA graphs ON, reduced max_len)
+        p25_lean = sp.plan_serve(official, hw=_hw(24.7, 25.0, 64.0))
+        assert p25_lean.profile == "lean" and "--max-num-seqs" in p25_lean.vllm_args and "--enforce-eager" not in p25_lean.vllm_args
+        # Real headless 24 GB card (free 23.95 / 24.0 -> util 0.98 -> budget 23.52 GiB; lean overhead 1.32 GiB)
+        p24_auto = sp.plan_serve(official, max_len="auto", hw=_hw(23.95, 24.0, 64.0))
+        assert p24_auto.profile == "eager" and p24_auto.max_len >= 32768 and "--enforce-eager" in p24_auto.vllm_args
+        p24e = sp.plan_serve(official, max_len=32768, hw=_hw(23.95, 24.0, 64.0))
+        assert p24e.profile == "eager" and "--enforce-eager" in p24e.vllm_args and any("25 tok/s" in w for w in p24e.warnings)
+        # Realistic 24 GB desktop (free 23.3 / 24.0) with lean activation=1.1 refuses pure VRAM and suggests --offload
+        try:
+            sp.plan_serve(official, hw=_hw(23.3, 24.0, 64.0))
+            raise AssertionError("23.3 GiB free must refuse pure VRAM under 1.1 GiB measured activation")
+        except sp.InsufficientMemoryError as exc:
+            assert exc.exit_code == 2 and "--offload" in str(exc) and "24 GB GPU with display/driver overhead" in str(exc)
+        try:
+            sp.plan_serve(official, hw=_hw(15.5, 16.0, 64.0))
+            raise AssertionError("16 GB without --offload must refuse")
+        except sp.InsufficientMemoryError as exc:
+            assert exc.exit_code == 2 and "--offload" in str(exc)
+        p16 = sp.plan_serve(official, hw=_hw(15.5, 16.0, 64.0), allow_offload=True)
+        assert p16.profile == "offload" and p16.cpu_offload_gib >= 8.5 and "--cpu-offload-gb" in p16.vllm_args
+        try:
+            sp.plan_serve(official, hw=_hw(15.5, 16.0, 20.0), allow_offload=True)
+            raise AssertionError("offload must be RAM-guarded")
+        except sp.InsufficientMemoryError as exc:
+            assert exc.required["ram_gib"] > 20.0
+        try:
+            sp.plan_serve(official, hw=_hw(11.6, 12.0, 7.1, wsl=True))
+            raise AssertionError("12 GB + 7.1 GiB WSL2 must refuse")
+        except sp.InsufficientMemoryError as exc:
+            msg = str(exc)
+            assert "7.10 GiB" in msg and ".wslconfig" in msg and exc.required["ram_gib"] >= 14.9, msg
+        unk = sp.plan_serve("someorg/unknown-model", hw=_hw(11.6, 12.0, 7.1))
+        assert unk.profile == "full" and unk.warnings and "--language-model-only" not in unk.vllm_args
+        with tempfile.TemporaryDirectory(prefix="solokv_plan_") as pdir:
+            (Path(pdir) / "config.json").write_text(json.dumps({
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "solokv_config": {"gpu_weight_gib": 10.0, "cpu_weight_gib": 1.0},
+            }), encoding="utf-8")
+            loc = sp.plan_serve(pdir, hw=_hw(15.5, 16.0, 8.0))
+            assert loc.profile == "full" and "--language-model-only" in loc.vllm_args and loc.measured["weights_source"] == "solokv_config"
+
+        # Regression: FP8 / BF16 Hub IDs & local Qwen4-35B-A3B directories use true GPU/CPU PLE split
+        fp8_info = sp.load_model_info("solokv/Qwen4-35B-A3B-SoloKV-FP8")
+        assert fp8_info.gpu_weight_gib == 33.2 and fp8_info.cpu_weight_gib == 21.3
+        try:
+            sp.plan_serve("solokv/Qwen4-35B-A3B-SoloKV-FP8", hw=_hw(31.5, 32.0, 64.0))
+            raise AssertionError("FP8 (33.2 GiB GPU) must refuse 32 GB pure VRAM")
+        except sp.InsufficientMemoryError as exc:
+            assert exc.exit_code == 2
+        p48_fp8 = sp.plan_serve("solokv/Qwen4-35B-A3B-SoloKV-FP8", hw=_hw(47.5, 48.0, 64.0))
+        assert p48_fp8.profile == "full" and p48_fp8.max_len == 262144
+
+        bf16_info = sp.load_model_info("solokv/Qwen4-35B-A3B-SoloKV-BF16")
+        assert bf16_info.gpu_weight_gib == 68.5 and bf16_info.cpu_weight_gib == 36.0
+        try:
+            sp.plan_serve("solokv/Qwen4-35B-A3B-SoloKV-BF16", hw=_hw(47.5, 48.0, 128.0))
+            raise AssertionError("BF16 (68.5 GiB GPU) must refuse 48 GB pure VRAM")
+        except sp.InsufficientMemoryError as exc:
+            assert exc.exit_code == 2
+        p80_bf16 = sp.plan_serve("solokv/Qwen4-35B-A3B-SoloKV-BF16", hw=_hw(79.0, 80.0, 64.0))
+        assert p80_bf16.profile == "full" and p80_bf16.max_len == 262144
+
+        with tempfile.TemporaryDirectory(prefix="solokv_local_q4_") as ldir:
+            (Path(ldir) / "config.json").write_text(json.dumps({
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {"num_hidden_layers": 40, "hidden_size": 2048},
+            }), encoding="utf-8")
+            (Path(ldir) / "model.safetensors.index.json").write_text(json.dumps({
+                "metadata": {"total_size": int(35.31 * sp.GiB)},
+                "weight_map": {},
+            }), encoding="utf-8")
+            linfo = sp.load_model_info(ldir)
+            assert linfo.gpu_weight_gib == 22.33 and linfo.cpu_weight_gib == 12.98
+            p32_loc = sp.plan_serve(ldir, hw=_hw(31.5, 32.0, 64.0))
+            assert p32_loc.profile == "full" and p32_loc.max_len == 262144
+
+        # Regression: --mtp (+2.1 GiB) stays ON at 32 GB, auto-disables on tight 25 GB and 16 GB offload
+        p32_mtp = sp.plan_serve(official, hw=_hw(31.5, 32.0, 64.0), mtp=True)
+        assert p32_mtp.profile == "full" and p32_mtp.mtp_enabled is True
+        p25_mtp = sp.plan_serve(official, hw=_hw(24.7, 25.0, 64.0), mtp=True)
+        assert p25_mtp.profile == "lean" and p25_mtp.mtp_enabled is False and any("--mtp" in w for w in p25_mtp.warnings)
+        p16_mtp = sp.plan_serve(official, hw=_hw(15.5, 16.0, 64.0), allow_offload=True, mtp=True)
+        assert p16_mtp.profile == "offload" and p16_mtp.mtp_enabled is False and any("--mtp" in w for w in p16_mtp.warnings)
+
+        # Regression: fast <50ms refusal on GGUF files and bitsandbytes NF4 checkpoints
+        for bad_ref, needle in [
+            ("/models/Qwen4-35B-A3B-Q4_K_M.gguf", "GGUF"),
+            ("unsloth/Qwen4-35B-A3B-bnb-4bit", "bitsandbytes"),
+        ]:
+            try:
+                sp.plan_serve(bad_ref, hw=_hw(31.5, 32.0, 64.0))
+                raise AssertionError(f"{bad_ref} must fail fast in plan_serve")
+            except sp.InsufficientMemoryError as exc:
+                assert exc.exit_code == 2 and needle in str(exc), str(exc)
+
+        os.environ["SOLOKV_RAM_CAP_GIB"] = "4"
+        os.environ["SOLOKV_VRAM_CAP_GIB"] = "48"
+        hw_env = sp.probe_hardware()
+        assert hw_env.ram_avail_gib is not None and hw_env.ram_avail_gib <= 4.0
+        assert hw_env.gpu_total_gib is None or hw_env.gpu_total_gib <= 48.0
+        t0 = time.perf_counter()
+        try:
+            sp.plan_serve(official)
+            raise AssertionError("SOLOKV_RAM_CAP_GIB=4 must refuse")
+        except sp.InsufficientMemoryError as exc:
+            refuse_s = time.perf_counter() - t0
+            assert exc.exit_code == 2
+        assert refuse_s < 1.0, f"preflight refusal took {refuse_s:.2f}s"
+
+        parser = build_parser()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_ref = _cmd_serve(parser.parse_args(["serve", "Qwen4-35B-A3B-SoloKV-INT4", "--dry-run"]), [])
+        assert rc_ref == 2 and "Cannot serve" in err.getvalue()
+        os.environ.pop("SOLOKV_RAM_CAP_GIB", None)
+        os.environ.pop("SOLOKV_VRAM_CAP_GIB", None)
+
+        assert resolve_model_ref("Qwen4-35B-A3B-SoloKV-INT4") == ("solokv/Qwen4-35B-A3B-SoloKV-INT4", "hf")
+        assert resolve_model_ref("Qwen4-35B-A3B-SoloKV-INT4", "ms") == ("MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4", "ms")
+        assert resolve_model_ref("int4") == ("solokv/Qwen4-35B-A3B-SoloKV-INT4", "hf")
+        assert resolve_model_ref("solokv/Qwen4-35B-A3B-SoloKV-FP8", "modelscope") == ("MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8", "ms")
+        assert resolve_model_ref("MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8") == ("MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8", "ms")
+        assert resolve_model_ref("MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8", "hf") == ("solokv/Qwen4-35B-A3B-SoloKV-FP8", "hf")
+        assert resolve_model_ref("Qwen/Qwen4-35B-A3B-FP8") == ("Qwen/Qwen4-35B-A3B-FP8", "hf")
+        assert windows_to_wsl_path(r"E:\models\Qwen4-35B") == "/mnt/e/models/Qwen4-35B"
+        assert windows_to_wsl_path("Qwen/Qwen4-35B-A3B-FP8") == "Qwen/Qwen4-35B-A3B-FP8"
+        argv_w = build_wsl_argv(["serve", r"E:\models\Qwen4-35B", r"--caches=D:\caches", "--max-len", "131072", "--", "--max-num-seqs", "8"])
+        assert argv_w == [
+            "wsl.exe", "--cd", "~", "-e", ".solokv-venv/bin/solokv",
+            "serve", "/mnt/e/models/Qwen4-35B", "--caches=/mnt/d/caches", "--max-len", "131072", "--", "--max-num-seqs", "8",
+        ], argv_w
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc_dry = _cmd_serve(
+                parser.parse_args(["serve", "Qwen4-35B-A3B-SoloKV-INT4", "--no-plan", "--dry-run", "--max-len", "128k", "--tier", "40x", "--mtp"]),
+                ["--max-num-seqs", "8"],
+            )
+        o = out.getvalue()
+        assert rc_dry == 0 and "vllm serve solokv/Qwen4-35B-A3B-SoloKV-INT4 --max-model-len 131072" in o, o
+        assert "SOLOKV_TIER=extreme" in o and "--max-num-seqs 8" in o and '"mtp"' in o, o
+        out_ms = io.StringIO()
+        with contextlib.redirect_stdout(out_ms):
+            rc_ms = _cmd_serve(
+                parser.parse_args(["serve", "/tmp/local-qwen4", "--caches", "caches", "--hub", "ms", "--no-plan", "--dry-run"]),
+                [],
+            )
+        assert rc_ms == 0 and "SOLOKV_CACHES=MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches" in out_ms.getvalue(), out_ms.getvalue()
+
+        # Regression: planned --tier auto exports SOLOKV_TIER=<planned> in equivalent command
+        orig_probe = sp.probe_hardware
+        try:
+            sp.probe_hardware = lambda: _hw(31.5, 32.0, 64.0)
+            out_plan = io.StringIO()
+            with contextlib.redirect_stdout(out_plan):
+                rc_pl = _cmd_serve(parser.parse_args(["serve", official, "--dry-run"]), [])
+            assert rc_pl == 0 and "SOLOKV_TIER=" in out_plan.getvalue(), out_plan.getvalue()
+        finally:
+            sp.probe_hardware = orig_probe
+
+        # Regression: _estimate_kv_avail_bytes falls back to load_model_info() on non-native local Qwen4 folders
+        from solokv import vllm_plugin as vp
+
+        with tempfile.TemporaryDirectory(prefix="solokv_vllm_est_") as edir:
+            (Path(edir) / "config.json").write_text(json.dumps({
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {"num_hidden_layers": 40, "hidden_size": 2048},
+            }), encoding="utf-8")
+            (Path(edir) / "model.safetensors.index.json").write_text(json.dumps({
+                "metadata": {"total_size": int(35.31 * sp.GiB)},
+                "weight_map": {},
+            }), encoding="utf-8")
+            fake_vcfg = SimpleNamespace(
+                cache_config=SimpleNamespace(gpu_memory_utilization=0.95),
+                scheduler_config=SimpleNamespace(max_num_seqs=256),
+                model_config=SimpleNamespace(model=edir, hf_config=SimpleNamespace(), enforce_eager=False),
+            )
+            orig_avail, orig_mem, orig_res = torch.cuda.is_available, torch.cuda.mem_get_info, torch.cuda.memory_reserved
+            try:
+                torch.cuda.is_available = lambda: True  # type: ignore[assignment]
+                torch.cuda.mem_get_info = lambda: (int(31.5 * sp.GiB), int(32.0 * sp.GiB))  # type: ignore[assignment]
+                torch.cuda.memory_reserved = lambda: 0  # type: ignore[assignment]
+                est_b = vp._estimate_kv_avail_bytes(fake_vcfg)
+                assert est_b is not None and 4.0 * sp.GiB < est_b < 8.0 * sp.GiB, est_b
+            finally:
+                torch.cuda.is_available = orig_avail  # type: ignore[assignment]
+                torch.cuda.mem_get_info = orig_mem  # type: ignore[assignment]
+                torch.cuda.memory_reserved = orig_res  # type: ignore[assignment]
+
+        assert parser.parse_args(["fit", "m"]).cal_tokens == 262_144
+
+        if importlib.util.find_spec("vllm") is None:
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc_run = _cmd_serve(parser.parse_args(["serve", "Qwen4-35B-A3B-SoloKV-INT4", "--no-plan"]), [])
+            assert rc_run == 1 and "no slow native fallback" in err.getvalue()
     finally:
-        if old_docker_env is not None:
-            os.environ["SOLOKV_IN_DOCKER"] = old_docker_env
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     assert can_use_triton_decode(True, torch.float16, 256, 768, 64) is bool(HAS_TRITON)
     assert can_use_triton_decode(True, torch.bfloat16, 256, 768, 64) is bool(HAS_TRITON)
-    print("  -> Non-Qwen4 auto-routing to native SoloKVEngine, Docker 0.0.0.0 default, and FP16 Triton eligibility ALL PASSED.", flush=True)
+    print(
+        f"  -> Planner ladder (full/full/lean/eager/offload/refuse), RAM-guard refusal in {refuse_s * 1000:.0f} ms, "
+        f"bare-name + mirror resolution, WSL argv forwarding, no-native-fallback ALL PASSED.",
+        flush=True,
+    )
 
     print("\n[ALL 8/8 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
 

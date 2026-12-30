@@ -18,7 +18,7 @@
 </p>
 
 <p>
-  <a href="https://doi.org/10.5281/zenodo.PENDING"><img src="https://img.shields.io/badge/Paper-DELOS-1f2937?style=flat-square" alt="Paper"></a>
+  <a href="https://doi.org/10.5281/zenodo.25782297"><img src="https://img.shields.io/badge/Paper-DELOS-1f2937?style=flat-square" alt="Paper"></a>
   <a href="https://huggingface.co/solokv"><img src="https://img.shields.io/badge/Hugging%20Face-solokv-f59e0b?style=flat-square" alt="Hugging Face"></a>
   <a href="https://modelscope.cn/profile/MyagentGPT"><img src="https://img.shields.io/badge/ModelScope-MyagentGPT-4f46e5?style=flat-square" alt="ModelScope"></a>
   <a href="https://github.com/vllm-project/vllm"><img src="https://img.shields.io/badge/vLLM-%E2%89%A5%200.36-2563eb?style=flat-square" alt="vLLM"></a>
@@ -33,7 +33,7 @@
 
 ## Overview
 
-**SoloKV** is the official open-source library and inference runtime for ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.PENDING](https://doi.org/10.5281/zenodo.PENDING)). Without modifying base model weights, SoloKV extracts compact `.safetensors` cross-layer subspace projections from frozen pretrained checkpoints and merges multi-layer attention KV caches into a single shared KV cache at inference time.
+**SoloKV** is the official open-source library and inference runtime for ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)). **With zero post-training weight updates, zero sliding-window truncation, and zero multi-layer chunk buffers**, SoloKV decouples layer-specific RoPE positional phase from matrix-absorbed content subspace projections on frozen pretrained checkpoints, merging multi-layer attention KV caches from token one into a single global shared KV cache while preserving 100% of historical tokens.
 
 <div align="center">
 <picture>
@@ -44,17 +44,17 @@
 
 SoloKV provides a modular cross-architecture library and serving runtime:
 
-- **Offline Shared-KV Extraction (`solokv fit`)**: Extracts and calibrates four shared-KV `.safetensors` tiers — 5× BF16, 10× FP8, 20× INT4, and 40× Extreme — from frozen pretrained checkpoints in ~2 minutes without altering backbone parameters.
+- **Offline Shared-KV Extraction (`solokv fit`)**: Extracts and calibrates four shared-KV `.safetensors` tiers — 5× BF16, 10× FP8, 20× INT4, and 40× Extreme — from frozen pretrained checkpoints in ~1–2 minutes in closed form (~2–5 minutes with `--calibrate`) without altering backbone parameters.
 - **Zero-Risk Reversible Loading**: Apply calibrated shared-KV projections onto existing local weights on demand, or stop the server anytime to restore the unmodified per-layer baseline with zero duplicate model storage on disk.
-- **Paged vLLM Backend with Dual-Path Prefill & Native MTP**: Integrates with vLLM 0.36+ through `vllm.general_plugins` with zero custom C++ compilation, combining Online-Softmax Flash-QSA prefill, matrix-absorbed decode, automatic prefix caching, structured reasoning and tool-call parsing, and Multi-Token Prediction across NVIDIA Ampere, Ada, Hopper, and Blackwell GPUs.
-- **PyTorch & Triton Reference Runtime**: Standalone `mount_solokv` and `solokv bench` interfaces for offline calibration, autoregressive fidelity verification, and general execution across custom model families.
+- **Zero-Patch vLLM Backend with Dual-Path Prefill & Native MTP**: Integrates with vLLM 0.36+ through the standard `vllm.general_plugins` entrypoint with zero vLLM source-file edits or C++ compilation, combining Online-Softmax Flash-QSA prefill, matrix-absorbed decode, automatic prefix caching, and Multi-Token Prediction across NVIDIA Ampere, Ada, Hopper, and Blackwell GPUs.
+- **PyTorch & Triton Reference Runtime**: Standalone `mount_solokv` and `SoloKVEngine` APIs for offline calibration and custom model families.
 
 ---
 
 ## News
 
-- **[2027-01] Flagship Native Release · Qwen4-35B-A3B**: Released standalone shared-KV weights alongside Official SoloKV Native Models for vLLM 0.36+ Dual-Path and MTP serving. Shrinks 1M-token KV cache from 20.00 GB down to **1.15 GB (20×) and 0.56 GB (40×)** across RTX 30 / 40 / 50, A100, L4, H100, and Blackwell GPUs, unlocking 256K+ context on a single 24 GB GPU and 16 × 256K concurrent streams on 32 GB.
-- **[2027-01] Paper & General Library · DELOS & SoloKV v0.2**: Released the DELOS preprint alongside the general `solokv fit` and `solokv bench` frozen-backbone extraction and calibration pipeline.
+- **[2026-12] Flagship Native Release · Qwen4-35B-A3B**: Released standalone shared-KV weights alongside Official SoloKV Native Models for vLLM 0.36+ Dual-Path and MTP serving. Shrinks 1M-token KV cache from 20.00 GB down to **1.15 GB (20×) and 0.56 GB (40×)** across RTX 30 / 40 / 50, A100, L4, H100, and Blackwell GPUs, unlocking 256K+ context on a single 24 GB GPU and 16 × 256K concurrent streams on 32 GB.
+- **[2026-12] Paper & General Library · DELOS & SoloKV v0.2**: Released the DELOS preprint alongside the general `solokv fit` frozen-backbone extraction pipeline and zero-config `vllm.general_plugins` runtime.
 
 ---
 
@@ -64,75 +64,69 @@ SoloKV provides a modular cross-architecture library and serving runtime:
 
 ```bash
 # Linux or Windows WSL2 (recommended inside a Python >= 3.10 venv / conda environment):
-pip install "solokv[vllm,modelscope]"
+pip install "solokv[vllm]"
+# Add ModelScope support for fast downloads in China:
+# pip install "solokv[vllm,modelscope]"
 
-# Windows Option 1 — WSL2 Direct (zero Windows Python setup required after installing inside WSL2 above):
-wsl -e bash -lc "solokv serve /mnt/e/models/Qwen4-35B-A3B --mtp"
-# Or install the lightweight CLI shim (`pip install solokv`) in Windows Python to run `solokv serve E:\models\...` directly in PowerShell.
+# Windows One-Line Setup (run in PowerShell — installs WSL2 venv + `solokv` Windows shim):
+irm https://raw.githubusercontent.com/Alexios-M/SoloKV/main/install.ps1 | iex
 
-# Windows Option 2 — Native Windows Python (no WSL2):
-# Install a prebuilt vLLM wheel from SystemPanic/vllm-windows, then run:
-pip install --no-deps solokv && pip install modelscope huggingface_hub safetensors fastapi uvicorn pydantic tiktoken
-
-# Windows / Linux Option 3 — Official Docker (binds 0.0.0.0:8000 automatically inside container):
+# Official Docker (binds 0.0.0.0:8000 automatically inside container):
 git clone https://github.com/Alexios-M/SoloKV.git && cd SoloKV
 docker build -t solokv .
-docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface solokv Qwen4-35B-A3B-SoloKV-INT4
+docker run --gpus all --ipc=host -p 8000:8000 -v ~/.cache/huggingface:/root/.cache/huggingface solokv solokv/Qwen4-35B-A3B-SoloKV-INT4
 ```
 
-### 2. Pick Your Setup — Serve in One Command
+### 2. Serve in One Command (Plain `vllm serve` or `solokv serve`)
 
-`solokv serve` automatically activates the vLLM paged backend on Qwen4, matches the 10× or 20× tier to your checkpoint, enables automatic prefix caching, registers reasoning and tool-call parsers, and applies official non-greedy sampling defaults:
+Once installed, **plain `vllm serve` automatically activates SoloKV via `vllm.general_plugins`** with zero source-file patching. Using `solokv serve` additionally probes your free VRAM and host RAM, dynamically selects the best fit profile and tier, and prints the exact equivalent `vllm serve` command:
 
 ```bash
-# Option A — Already have Qwen4-35B-A3B locally in BF16, FP8, INT8, AWQ, 4-bit, or FP8-KV?
-# Zero weight redownload: applies matching shared-KV projections (~65 MB) in memory; stop anytime to restore original weights
-solokv serve /path/to/your/local/Qwen4-35B-A3B --mtp
+# Option A — Official SoloKV Native Models (fresh download, built-in four-tier shared KV cache):
+solokv serve solokv/Qwen4-35B-A3B-SoloKV-INT4              # 24–32 GB single GPU (add --mtp on 32 GB+; add --offload on 24 GB desktop w/ monitor)
+solokv serve solokv/Qwen4-35B-A3B-SoloKV-FP8 --mtp         # 48 GB+ workstation GPU · 10x + Native MTP
 
-# Option B — Pull Official SoloKV Native Models (built-in shared KV cache, ready to run out of the box):
-solokv serve Qwen4-35B-A3B-SoloKV-INT4                             # 32 GB single GPU · 20x tier · full-VRAM 256K+
-solokv serve Qwen4-35B-A3B-SoloKV-INT4 --tier 40x --gpu-util 0.94  # 24 GB single GPU · 40x tier · pure-VRAM 256K
-solokv serve Qwen4-35B-A3B-SoloKV-FP8 --mtp                        # 48 GB+ workstation GPU · 10x + Native MTP
+# Or run standard native vLLM directly (auto-discovers solokv_caches/ with zero env vars):
+vllm serve solokv/Qwen4-35B-A3B-SoloKV-INT4 --language-model-only --gpu-memory-utilization 0.95
 
-# Memory-Constrained 12 GB – 16 GB GPU + >=48–64 GB System RAM (offloads MoE weights over PCIe at reduced decode speed):
-solokv serve Qwen4-35B-A3B-SoloKV-INT4 --max-len 65536
+# Option B1 — Drop-In ~65 MB Retrofit onto Existing Local Qwen4-35B-A3B (zero weight edits, delete anytime to restore):
+# 1) Download a single ~65 MB projection into <your_model>/solokv_caches/ (use solokv_fp8.safetensors on 36 GB+, solokv_extreme.safetensors for tight 24 GB):
+hf download solokv/Qwen4-35B-A3B-SoloKV-Caches solokv_int4.safetensors \
+  --local-dir /path/to/your/Qwen4-35B-A3B/solokv_caches
+# 2) Serve with solokv serve OR your existing vllm serve command (add --mtp on 32 GB+):
+solokv serve /path/to/your/Qwen4-35B-A3B                   # or plain: vllm serve /path/to/your/Qwen4-35B-A3B --language-model-only --gpu-memory-utilization 0.95
+# 12 GB – 16 GB GPU (+ >=48 GB System RAM; PCIe MoE offload at reduced decode speed):
+solokv serve /path/to/your/Qwen4-35B-A3B-4bit --offload --max-len 65536
+# 3) Restore 100% unmodified original model anytime — just delete the folder (or run with SOLOKV_DISABLE=1):
+rm -rf /path/to/your/Qwen4-35B-A3B/solokv_caches
 
-# Stream chat in a second terminal anytime at zero extra VRAM:
-solokv chat
+# Option B2 — Zero-Touch On-the-Fly Overlay (also works on HF repos already cached in ~/.cache/huggingface):
+solokv serve /path/to/your/Qwen4-35B-A3B --caches solokv/Qwen4-35B-A3B-SoloKV-Caches
+solokv serve Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16 --caches solokv/Qwen4-35B-A3B-SoloKV-Caches
 
-# Tip: switch tiers anytime via --tier 10x | 20x | 40x | 5x
+# Tip: override tiers via --tier fp8 | int4 | extreme | bf16, or pass --dry-run to inspect the memory plan
 ```
 
+- **Checkpoint Compatibility & Windows WSL2 RAM**: Works directly on Hugging Face / vLLM `.safetensors` checkpoints (`BF16`, `FP8`, `INT8`, `AWQ`, `GPTQ`, `compressed-tensors`). `GGUF` (`llama.cpp` / `Ollama`) and `bitsandbytes` NF4 are not directly served by vLLM's Qwen4 MoE backend (community `llama.cpp` / `SGLang` PRs welcome). For heavily fine-tuned derivatives whose attention weights drifted, regenerate matched projections in ~1–2 min closed-form (~2–5 min with `--calibrate`) via `solokv fit --calibrate`. On Windows WSL2, raise the default 50% RAM cap in `%UserProfile%\.wslconfig` (`[wsl2]` → `memory=48GB`, then `wsl --shutdown`) before running `Qwen4-35B-A3B`, especially with `--offload`.
 - **Automatic Prefix Caching**: Enabled by default across all tiers with native-equivalent hit rates, reaching 99.3% revisit hit rate across 8 × 48K concurrent coding sessions on a single 32 GB GPU and cutting response latency from 5.62 s to 0.22 s.
-- **Official Sampling Defaults, Fully Adjustable**: Uses official Qwen4 Thinking sampling defaults (`temperature=1.0`, `top_p=0.95`, `top_k=20`) when client requests omit sampling fields, while remaining freely adjustable in any client UI or via `--temperature`, `--top-p`, and `--top-k`.
-- **Native `--mtp` Guidance**: Accelerates interactive 1–8 stream chat and coding-agent decode by 40%–85% on 24 GB+ GPUs; omit `--mtp` for 16+ high-concurrency batching or PCIe CPU-offload setups.
+- **Native `--mtp` Guidance**: Accelerates interactive 1–8 stream chat and coding-agent decode by 40%–85% on 32 GB+ GPUs (+~2.1 GiB draft-layer VRAM; `solokv serve` automatically disables `--mtp` on tight 24 GB or PCIe `--offload` setups to prevent OOM).
 
 ### 3. Adapt Custom Fine-Tunes & Other Architectures
 
-Use the standalone PyTorch and Triton pipeline to extract, calibrate, and serve shared-KV subspace weights for custom checkpoints or other open-source architectures (`solokv serve` automatically routes non-Qwen4 models to the standalone `SoloKVEngine` runtime):
-
 ```bash
+pip install "solokv[fit]"
+
 # Extract & calibrate 5x / 10x / 20x / 40x shared-KV .safetensors weights from a frozen model
 # Pass --corpus-jsonl your_texts.jsonl with diverse samples for optimal calibration alignment
 solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
-
-# Verify autoregressive PPL, stepwise KL drift, Top-1 / Top-5 overlap, and passkey retrieval
-solokv bench /path/to/your-model --cache-dir ./solokv_caches
 ```
 
 ### 4. Local Agent & Client Integration
 
-`solokv serve` exposes OpenAI `/v1/chat/completions` (with automatic reasoning folding and `tool_calls`) alongside Anthropic `/v1/messages` on `http://127.0.0.1:8000`. Run `solokv connect` to print ready-to-copy client snippets:
+The server exposes a standard OpenAI-compatible API at `http://127.0.0.1:8000/v1`:
 
 - **Desktop Clients (Cherry Studio, Open WebUI, Chatbox)**: Provider `OpenAI Compatible`, Base URL `http://127.0.0.1:8000/v1`, API Key `solokv`.
-- **Coding Agents (Claude Code, Cursor, Cline, OpenCode)**:
-  ```bash
-  # Linux / macOS
-  ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=solokv claude
-
-  # Windows PowerShell
-  $env:ANTHROPIC_BASE_URL="http://127.0.0.1:8000"; $env:ANTHROPIC_API_KEY="solokv"; claude
-  ```
+- **Coding Agents (OpenCode, Cline, Roo Code, Cursor)**: Select `OpenAI Compatible`, point Base URL to `http://127.0.0.1:8000/v1`, and set the served model ID.
 
 ---
 
@@ -183,7 +177,7 @@ Interactive single-stream generation with native MTP reaches 213–224 tok/s, an
 
 <br>
 
-Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and half-width 4-bit shared KV representations. Exact per-token byte counts include group-64 quantization scales and higher-precision rotary position channels:
+Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and half-width 4-bit shared KV representations across Qwen4's 10 full/sparse attention layers (`20,480 B → 1,180 B / 576 B` per token, including group-64 scales and higher-precision rotary channels). Qwen4's lightweight `QSAIndexer` keys and 30 `GatedDeltaNet` recurrent state buffers remain unmodified, expanding the end-to-end vLLM hybrid token pool on 32 GiB from `0.42M` to `3.81M–5.71M` tokens (`9.1×–13.6×`). `Top-5 Overlap` denotes teacher Top-1 token containment within the student's Top-5 predictions (`P(arg max p_teacher ∈ Top-5(p_student))`):
 
 | Tier | Tier Class | Raw Row Size | Resident KV at 128K | Resident KV at 1M | Autoregressive PPL | Top-1 Agreement | Top-5 Overlap | Stepwise KLD |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -219,13 +213,14 @@ For research collaboration, custom model adaptation, or production deployment in
 If SoloKV is helpful in your research or engineering workflows, please consider citing our paper:
 
 ```bibtex
-@misc{delos2027,
-  title  = {DELOS: Depth-Independent KV Caching for Pretrained Language Models},
-  author = {The DELOS and SoloKV Authors},
-  year   = {2027},
-  doi    = {10.5281/zenodo.PENDING},
-  url    = {https://doi.org/10.5281/zenodo.PENDING},
-  note   = {Zenodo Preprint}
+@misc{ma2026delos,
+  title     = {DELOS: Depth-Independent KV Caching for Pretrained Language Models},
+  author    = {Ma, Alexios},
+  month     = dec,
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.25782297},
+  url       = {https://doi.org/10.5281/zenodo.25782297}
 }
 ```
 

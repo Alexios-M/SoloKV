@@ -12,6 +12,7 @@ import copy
 import gc
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,48 @@ from safetensors.torch import save_file
 
 from .backbone import SoloKVBackbone
 from .kernels import normalize_quant_mode, resolve_slice_quants
+
+_HF_CACHE_RE = re.compile(r"models--([^/\\]+?)--([^/\\]+)")
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*/[\w.\-]+$")
+
+
+def sanitize_model_id(model_id: str | Path | None) -> str:
+    """Returns a portable model id: `org/repo` for hub ids, the folder name for local paths.
+
+    Never returns absolute paths such as `/content/...` or `E:\\...` (they leak into published headers).
+    HF cache paths (`.../models--org--repo/snapshots/<sha>`) map back to `org/repo`.
+    """
+    if model_id is None:
+        return ""
+    s = str(model_id).strip()
+    if not s:
+        return ""
+    norm = s.replace("\\", "/")
+    m = _HF_CACHE_RE.search(norm)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    is_drive = len(norm) > 1 and norm[1] == ":" and norm[0].isalpha()
+    looks_path = is_drive or norm.startswith(("/", "~", "./", "../")) or norm in (".", "..")
+    if not looks_path and _REPO_ID_RE.match(norm) and not Path(s).exists():
+        return norm
+    name = [p for p in norm.rstrip("/").split("/") if p and p not in (".", "..")]
+    if not name:
+        return Path(s).resolve().name
+    return name[-1] if not (is_drive and len(name) == 1) else ""
+
+
+def _package_version() -> str:
+    try:
+        from . import __version__
+
+        return str(__version__)
+    except Exception:
+        try:
+            from importlib.metadata import version
+
+            return version("solokv")
+        except Exception:
+            return "0.0.0"
 
 
 def _top_k_eigh_sym(G_sym: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -77,7 +120,7 @@ class SoloKVCodec(nn.Module):
         self.tier = str(tier).lower()
         self.quant_rope, self.quant_abs = resolve_slice_quants(self.tier, quant_rope, quant_abs)
         self.quant_mode = self.quant_abs
-        self.model_id = str(model_id)
+        self.model_id = sanitize_model_id(model_id)
         self.meta: dict[str, Any] = dict(meta or {})
 
         D_kr = self.G * self.d_rot
@@ -319,7 +362,8 @@ class SoloKVCodec(nn.Module):
 
         header_meta = {
             "format": "solokv_v2",
-            "model_id": self.model_id,
+            "solokv_version": _package_version(),
+            "model_id": sanitize_model_id(self.model_id),
             "tier": self.tier,
             "quant_mode": self.quant_mode,
             "quant_rope": self.quant_rope,
@@ -443,9 +487,9 @@ class SoloKVCodec(nn.Module):
 
         manifest = {
             "engine": "SoloKV",
-            "version": "0.2.0",
-            "base_model": self.model_id,
-            "architecture": backbone.arch_summary(),
+            "version": _package_version(),
+            "base_model": sanitize_model_id(self.model_id),
+            "architecture": {**backbone.arch_summary(), "model_id": sanitize_model_id(backbone.arch_summary().get("model_id", self.model_id))},
             "fit_diagnostics": self.meta,
             "default_tier": "fp8",
             "tiers": tiers_dict,

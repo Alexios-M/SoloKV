@@ -3,8 +3,8 @@
 Supports out-of-the-box:
   - `Qwen/Qwen4-35B-A3B` & `Qwen/Qwen4-35B-A3B-FP8` (`Qwen4MoeForConditionalGeneration` / `qwen4_moe`,
     including QSA sparse attention layers, gated query projections, and optional Host-RAM offload
-    for the 20.5B Per-Layer N-gram Embedding / PLE table)
-  - `Qwen3.5` / `Qwen3.8` Dense & MoE families (`4B / 9B / 27B / 35B-A3B`)
+    for the 20.5B Per-Layer Embedding (PLE) table)
+  - `Qwen3.5` / `Qwen3-Next` Dense & MoE families (`4B / 9B / 27B / 35B-A3B`)
   - `Llama-3` / `Mistral` / Pure-RoPE or Partial-RoPE GQA CausalLMs
   - Community quantized checkpoints (`FP8`, `AWQ`, `GPTQ-Int4`, `NVFP4`)
 """
@@ -220,9 +220,9 @@ class SoloKVBackbone:
         trust_remote_code: bool = True,
         local_files_only: bool = False,
     ) -> "SoloKVBackbone":
-        """Loads any Qwen4 / Qwen3.5 / Qwen3.8 / Llama-3 checkpoint cleanly.
+        """Loads any Qwen4 / Qwen3.5 / Qwen3-Next / Llama-3 checkpoint cleanly.
 
-        When `offload_ple_to_cpu=True` on Qwen4 models containing large Per-Layer N-gram Embedding (PLE/Engram)
+        When `offload_ple_to_cpu=True` on Qwen4 models containing large Per-Layer Embedding (PLE)
         tables (~20.5 GB), automatically places PLE embedding submodules on CPU RAM if VRAM is < 72 GB so
         32GB/48GB GPUs don't OOM on load.
         """
@@ -235,7 +235,7 @@ class SoloKVBackbone:
         arch_names = list(getattr(cfg, "architectures", None) or [])
         mtype = str(getattr(cfg, "model_type", "") or "").lower()
 
-        # Resolve appropriate multimodal ConditionalGeneration class when architecture is VLM (Qwen4 / Qwen3.5 / Qwen3.8)
+        # Resolve appropriate multimodal ConditionalGeneration class when architecture is VLM (Qwen4 / Qwen3.5 / Qwen3-Next)
         model_cls = None
         for arch in arch_names:
             if hasattr(transformers, arch):
@@ -325,7 +325,7 @@ class SoloKVBackbone:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        # Optional PLE / Engram CPU offload for consumer 24GB-48GB GPUs if loaded fully on single device
+        # Optional Per-Layer Embedding (PLE) CPU offload for consumer 24GB-48GB GPUs if loaded fully on single device
         if offload_ple_to_cpu and str(device).startswith("cuda") and 0 < total_vram_gb < 70.0:
             for name, sub in lm.named_modules():
                 lname = name.lower()

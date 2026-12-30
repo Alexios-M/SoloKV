@@ -15,15 +15,20 @@ from __future__ import annotations
 
 import math
 import os
+import socket
 import sys
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
+from urllib.parse import urlparse
 
 import torch
 
+from . import plan as solokv_plan
 from .codec import SoloKVCodec
-from .kernels import QUANT_MODE_TO_ID
+from .kernels import QUANT_MODE_TO_ID, normalize_quant_mode
+
+DEFAULT_MODELS_DIR = Path(os.environ.get("SOLOKV_HOME", Path.home() / ".solokv" / "models"))
 
 try:
     import triton
@@ -58,11 +63,21 @@ class SoloKVPagedLayout:
 
     @classmethod
     def from_codec(cls, codec: SoloKVCodec) -> "SoloKVPagedLayout":
-        qr, qa = codec.quant_rope, codec.quant_abs
+        return cls._from_parts(codec.tier, codec.quant_rope, codec.quant_abs, int(codec.block_rope_dims), int(codec.d_abs))
+
+    @classmethod
+    def from_meta(cls, meta: Mapping[str, str]) -> "SoloKVPagedLayout":
+        """Builds the row layout from a `solokv_v2` safetensors header alone (no tensor loads)."""
+        qr = normalize_quant_mode(meta.get("quant_rope") or meta.get("quant_mode") or "bf16")
+        qa = normalize_quant_mode(meta.get("quant_abs") or meta.get("quant_mode") or "bf16")
+        r_dim = int(meta["block_rope_dims"])
+        d_abs = int(meta.get("d_abs") or (int(meta["d_slot"]) - r_dim))
+        return cls._from_parts(str(meta.get("tier", "fp8")).lower(), qr, qa, r_dim, d_abs)
+
+    @classmethod
+    def _from_parts(cls, tier: str, qr: str, qa: str, r_dim: int, d_abs: int) -> "SoloKVPagedLayout":
         qid_r = QUANT_MODE_TO_ID[qr]
         qid_a = QUANT_MODE_TO_ID[qa]
-        r_dim = int(codec.block_rope_dims)
-        d_abs = int(codec.d_abs)
 
         cr_bytes = r_dim * 2 if qid_r == 0 else (r_dim if qid_r == 1 else r_dim // 2)
         ca_bytes = d_abs * 2 if qid_a == 0 else (d_abs if qid_a == 1 else d_abs // 2)
@@ -76,7 +91,7 @@ class SoloKVPagedLayout:
         row_bytes = _round_up(off_cas + cas_bytes, 16)
 
         return cls(
-            tier=codec.tier,
+            tier=tier,
             r_dim=r_dim,
             d_abs=d_abs,
             quant_rope=qr,
@@ -1331,13 +1346,14 @@ _ACTIVE_STATE: dict[str, Any] = {
     "layout": None,
     "runtime": None,
     "leader_layer_name": None,
+    "explicit": False,
+    "candidates": None,
+    "active_for": None,
 }
 
 
 def download_hub_solokv_file(repo_id: str, tier: str = "fp8") -> Path | None:
     """Downloads a single `solokv_<tier>.safetensors` (~33–65 MB) from ModelScope or Hugging Face into `~/.solokv/models/`."""
-    from .hub_manager import DEFAULT_MODELS_DIR
-
     rid = str(repo_id).strip()
     if "/" not in rid or rid.startswith(("/", ".", "~")) or (len(rid) > 1 and rid[1] == ":"):
         return None
@@ -1389,8 +1405,6 @@ def download_hub_solokv_file(repo_id: str, tier: str = "fp8") -> Path | None:
 
 
 def resolve_solokv_safetensors(cache_dir_or_file: str | Path, tier: str = "fp8") -> Path:
-    from .hub_manager import DEFAULT_MODELS_DIR
-
     raw = str(cache_dir_or_file).strip()
     p = Path(raw).expanduser()
     if p.is_file():
@@ -1434,9 +1448,15 @@ def enable_solokv_vllm(
     layout = SoloKVPagedLayout.from_codec(codec)
     _ACTIVE_STATE["codec"] = codec
     _ACTIVE_STATE["layout"] = layout
+    _ACTIVE_STATE["explicit"] = True
 
     if not _ACTIVE_STATE["installed"]:
-        _install_vllm_patches()
+        if not ADAPTERS.install_all():
+            v_ver = getattr(sys.modules.get("vllm"), "__version__", "not installed")
+            raise RuntimeError(
+                f"[SoloKV-vLLM] Failed to import Qwen4 QSA modules from vLLM (detected vLLM={v_ver}; "
+                f"verified compatible with `vllm==0.36.0`)."
+            )
         _ACTIVE_STATE["installed"] = True
 
     print(
@@ -1465,7 +1485,433 @@ def _get_or_create_runtime(vllm_config: Any, device: torch.device) -> SoloKVvLLM
     return rt
 
 
-def _install_vllm_patches() -> None:
+# ==============================================================================
+# 4. Zero-Env Auto-Activation: Adapter Registry, Cache Discovery, Fingerprint & Auto Tier
+# ==============================================================================
+
+SOLOKV_FORMAT = "solokv_v2"
+CACHE_GLOB = "solokv_caches/*.safetensors"
+CACHE_PATTERNS: tuple[str, ...] = ("solokv_caches/*.safetensors", "solokv_*.safetensors")
+
+
+def _log(msg: str) -> None:
+    print(f"[SoloKV-vLLM] {msg}", flush=True)
+
+
+@dataclass
+class VLLMAdapter:
+    """One vLLM architecture family SoloKV can patch (e.g. Qwen4 QSA)."""
+
+    name: str
+    architectures: tuple[str, ...]
+    model_types: tuple[str, ...]
+    install: Callable[[], bool]
+    installed: bool = False
+
+    def matches(self, model_config: Any) -> bool:
+        archs: list[str] = []
+        arch = getattr(model_config, "architecture", None)
+        if isinstance(arch, str) and arch:
+            archs.append(arch)
+        hf_cfg = getattr(model_config, "hf_config", None)
+        archs.extend(str(a) for a in (getattr(model_config, "architectures", None) or getattr(hf_cfg, "architectures", None) or []))
+        if any(a in self.architectures for a in archs):
+            return True
+        mtypes = {str(getattr(hf_cfg, "model_type", "") or "").lower()}
+        mtypes.add(str(getattr(getattr(model_config, "hf_text_config", None), "model_type", "") or "").lower())
+        return bool(mtypes & set(self.model_types))
+
+
+class VLLMAdapterRegistry:
+    """Architecture dispatch for the vLLM plugin. New families register an adapter instead of editing hooks."""
+
+    def __init__(self) -> None:
+        self._adapters: list[VLLMAdapter] = []
+
+    def register(self, adapter: VLLMAdapter) -> VLLMAdapter:
+        self._adapters = [a for a in self._adapters if a.name != adapter.name] + [adapter]
+        return adapter
+
+    def names(self) -> list[str]:
+        return [a.name for a in self._adapters]
+
+    def match(self, model_config: Any) -> VLLMAdapter | None:
+        for a in self._adapters:
+            try:
+                if a.matches(model_config):
+                    return a
+            except Exception:
+                continue
+        return None
+
+    def install_all(self) -> list[str]:
+        """Installs every adapter whose vLLM modules import cleanly. Never raises."""
+        done: list[str] = []
+        for a in self._adapters:
+            if not a.installed:
+                try:
+                    a.installed = bool(a.install())
+                except Exception as exc:  # pragma: no cover - depends on the vLLM build
+                    if os.environ.get("SOLOKV_DEBUG") == "1":
+                        _log(f"adapter `{a.name}` not installed: {exc}")
+                    a.installed = False
+            if a.installed:
+                done.append(a.name)
+        return done
+
+
+def _read_solokv_header(path: str | Path) -> dict[str, str] | None:
+    """Reads only the safetensors header metadata; returns it when `format == solokv_v2`."""
+    meta: dict[str, str] | None = None
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            meta = dict(f.metadata() or {})
+    except Exception:
+        try:
+            import json as _json
+            import struct
+
+            with open(path, "rb") as fp:
+                n = struct.unpack("<Q", fp.read(8))[0]
+                if n > 100 * 1024 * 1024:
+                    return None
+                meta = dict((_json.loads(fp.read(n)) or {}).get("__metadata__") or {})
+        except Exception:
+            return None
+    if not meta or meta.get("format") != SOLOKV_FORMAT:
+        return None
+    return meta
+
+
+def _use_modelscope_for_repo(rid: str = "") -> bool:
+    if os.environ.get("VLLM_USE_MODELSCOPE", "").lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("SOLOKV_HUB", "").lower() in ("ms", "modelscope"):
+        return True
+    return rid.strip().lower().startswith("myagentgpt/")
+
+
+def _hub_reachable(timeout: float = 2.0, use_ms: bool | None = None) -> bool:
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("SOLOKV_OFFLINE") == "1":
+        return False
+    if use_ms is None:
+        use_ms = _use_modelscope_for_repo()
+    endpoint = os.environ.get("MODELSCOPE_DOMAIN", "https://modelscope.cn") if use_ms else os.environ.get("HF_ENDPOINT", "https://huggingface.co")
+    if "://" not in endpoint:
+        endpoint = "https://" + endpoint
+    u = urlparse(endpoint)
+    try:
+        with socket.create_connection((u.hostname or "huggingface.co", u.port or 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _hub_fetch_caches(repo: str, revision: str | None = None, errors: list[str] | None = None) -> Path | None:
+    """Fetches only SoloKV `.safetensors` files of a hub repo (HF or ModelScope)."""
+    rid = str(repo).strip()
+    if rid.count("/") != 1 or rid.startswith(("/", ".", "~")) or (len(rid) > 1 and rid[1] == ":"):
+        return None
+    use_ms = _use_modelscope_for_repo(rid)
+    online = _hub_reachable(use_ms=use_ms)
+    patterns = list(CACHE_PATTERNS)
+    if use_ms:
+        try:
+            import inspect as _inspect
+            from modelscope import snapshot_download as ms_snapshot
+
+            params = _inspect.signature(ms_snapshot).parameters
+            kw: dict[str, Any] = {"revision": revision or None}
+            if "allow_patterns" in params:
+                kw["allow_patterns"] = patterns
+            elif "allow_file_pattern" in params:
+                kw["allow_file_pattern"] = patterns
+            if "local_files_only" in params:
+                kw["local_files_only"] = not online
+            root = ms_snapshot(rid, **kw)
+            return Path(root) if root else None
+        except Exception as exc:
+            if errors is not None:
+                errors.append(f"modelscope `{rid}`: {exc}")
+            return None
+    try:
+        from huggingface_hub import snapshot_download
+
+        root = snapshot_download(rid, revision=revision or None, allow_patterns=patterns, local_files_only=not online)
+        return Path(root) if root else None
+    except Exception as exc:
+        if errors is not None:
+            errors.append(f"huggingface `{rid}`: {exc}")
+        return None
+
+
+def _cache_files_under(root: str | Path) -> list[Path]:
+    p = Path(str(root)).expanduser()
+    if p.is_file():
+        return [p]
+    if not p.is_dir():
+        return []
+    out = sorted(p.glob("*.safetensors"))
+    if (p / "solokv_caches").is_dir():
+        out += sorted((p / "solokv_caches").glob("*.safetensors"))
+    return out
+
+
+def _discover(model_config: Any, errors: list[str] | None = None) -> dict[str, tuple[str, dict[str, str]]]:
+    """Finds SoloKV tier files for a model: `{tier: (path, header_meta)}`. Reads headers only.
+
+    Search order: `SOLOKV_CACHES` env, `hf_config.solokv_caches` (set via `--hf-overrides`),
+    `<local model>/solokv_caches/`, then a hub snapshot limited to `solokv_caches/*.safetensors`.
+    """
+    hf_cfg = getattr(model_config, "hf_config", None)
+    override = getattr(hf_cfg, "solokv_caches", None)
+    if override is None and isinstance(getattr(hf_cfg, "solokv_config", None), dict):
+        override = hf_cfg.solokv_config.get("caches")
+    model = str(getattr(model_config, "model", "") or "")
+    revision = getattr(model_config, "revision", None)
+
+    roots: list[str | Path] = []
+    for src in (os.environ.get("SOLOKV_CACHES"), override):
+        if src:
+            roots.append(src)
+    if model and Path(model).expanduser().is_dir():
+        mdir = Path(model).expanduser()
+        cdir = mdir / "solokv_caches"
+        for rf in sorted(mdir.glob("solokv_*.safetensors")):
+            if _read_solokv_header(rf) is None:
+                continue
+            try:
+                cdir.mkdir(exist_ok=True)
+                import shutil as _shutil
+
+                _shutil.move(str(rf), str(cdir / rf.name))
+                _log(
+                    f"Moved root-level {rf.name} into {cdir}/ so vLLM's weight loader does not treat it as a backbone shard "
+                    "(delete solokv_caches/ anytime to restore vanilla vLLM)."
+                )
+            except OSError as exc:
+                raise RuntimeError(
+                    f"[SoloKV-vLLM] Found SoloKV projection file `{rf}` directly in the model root directory ({exc}). "
+                    f"Move `solokv_*.safetensors` into `{cdir}/` (or keep it outside the model directory and pass `SOLOKV_CACHES=/path/to/file.safetensors`) "
+                    "so vLLM does not attempt to load it as a backbone weight shard."
+                ) from exc
+        roots.append(cdir)
+
+    files: list[Path] = []
+    for r in roots:
+        local = _cache_files_under(r)
+        if not local and isinstance(r, str) and r.count("/") == 1 and not Path(r).expanduser().exists():
+            fetched = _hub_fetch_caches(r, errors=errors)
+            local = _cache_files_under(fetched) if fetched else []
+        files.extend(local)
+    if not files and model and not Path(model).expanduser().exists():
+        fetched = _hub_fetch_caches(model, revision, errors=errors)
+        files.extend(_cache_files_under(fetched) if fetched else [])
+
+    found: dict[str, tuple[str, dict[str, str]]] = {}
+    for f in files:
+        meta = _read_solokv_header(f)
+        if meta is None:
+            continue
+        tier = str(meta.get("tier", "")).lower() or f.stem.replace("solokv_", "")
+        found.setdefault(tier, (str(f), meta))
+    return found
+
+
+def _expected_fingerprint(tcfg: Any) -> dict[str, int | None]:
+    def _get(name: str, default: Any = None) -> Any:
+        if isinstance(tcfg, Mapping):
+            return tcfg.get(name, default)
+        return getattr(tcfg, name, default)
+
+    layer_types = list(_get("layer_types") or [])
+    L_fa = sum(1 for lt in layer_types if lt in ("indexed_attention", "full_attention")) if layer_types else None
+    G = _get("num_key_value_heads")
+    hd = _get("head_dim")
+    if hd is None and _get("hidden_size") and _get("num_attention_heads"):
+        hd = int(_get("hidden_size")) // int(_get("num_attention_heads"))
+    prf = _get("partial_rotary_factor")
+    if prf is None:
+        for key in ("rope_parameters", "rope_scaling"):
+            rp = _get(key)
+            if isinstance(rp, Mapping) and rp.get("partial_rotary_factor") is not None:
+                prf = rp["partial_rotary_factor"]
+                break
+    d_rot = int(round(int(hd) * float(prf if prf is not None else 1.0))) if hd is not None else None
+    return {
+        "L_fa": L_fa,
+        "G": int(G) if G is not None else None,
+        "hd": int(hd) if hd is not None else None,
+        "d_rot": d_rot,
+    }
+
+
+def _fingerprint_ok(meta: Mapping[str, Any], tcfg: Any) -> tuple[bool, str]:
+    """Checks `L_fa`, `G`, `hd` and `d_rot` of a `solokv_v2` header against the model's text config."""
+    exp = _expected_fingerprint(tcfg)
+    bad: list[str] = []
+    for key, want in exp.items():
+        try:
+            got = int(meta.get(key))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            bad.append(f"{key}=missing")
+            continue
+        if want is None or got != want:
+            bad.append(f"{key}={got} (model {want})")
+    return (not bad), ", ".join(bad)
+
+
+def _tier_rows(cands: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict[str, int]:
+    rows: dict[str, int] = {}
+    for tier, (_, meta) in cands.items():
+        try:
+            rows[tier] = SoloKVPagedLayout.from_meta(meta).row_bytes
+        except Exception:
+            continue
+    return rows
+
+
+def _estimate_kv_avail_bytes(vllm_config: Any) -> float | None:
+    """`min(util * real_total, cap) - reserved - act - graph` at spec time (after weights are loaded)."""
+    if not torch.cuda.is_available():
+        return None
+    try:
+        _free_b, real_total_b = torch.cuda.mem_get_info()
+    except Exception:
+        return None
+    cache_cfg = getattr(vllm_config, "cache_config", None)
+    sched_cfg = getattr(vllm_config, "scheduler_config", None)
+    model_cfg = getattr(vllm_config, "model_config", None)
+    util = float(getattr(cache_cfg, "gpu_memory_utilization", 0.9) or 0.9)
+    budget_b = util * float(real_total_b)
+    cap = os.environ.get("SOLOKV_VRAM_CAP_GIB")
+    if cap:
+        try:
+            budget_b = min(budget_b, float(cap) * solokv_plan.GiB)
+        except ValueError:
+            pass
+    reserved = float(torch.cuda.memory_reserved())
+    sc = getattr(getattr(model_cfg, "hf_config", None), "solokv_config", None)
+    w_est = float(sc.get("gpu_weight_gib", 0.0)) * solokv_plan.GiB if isinstance(sc, dict) else 0.0
+    if w_est <= 0.0 and model_cfg is not None:
+        try:
+            m_ref = str(getattr(model_cfg, "model", "") or "")
+            if m_ref:
+                minfo = solokv_plan.load_model_info(m_ref)
+                if minfo.gpu_weight_gib:
+                    w_est = float(minfo.gpu_weight_gib) * solokv_plan.GiB
+        except Exception:
+            pass
+    if reserved < 0.5 * w_est:
+        reserved = w_est  # spec computed before weight load: use the measured checkpoint weight size
+    if getattr(model_cfg, "enforce_eager", False):
+        act, graph = solokv_plan.ACTIVATION_GIB["eager"], 0.0
+    elif int(getattr(sched_cfg, "max_num_seqs", 256) or 256) <= 16:
+        act, graph = solokv_plan.ACTIVATION_GIB["lean"], solokv_plan.GRAPH_GIB["lean"]
+    else:
+        act, graph = solokv_plan.ACTIVATION_GIB["full"], solokv_plan.GRAPH_GIB["full"]
+    return budget_b - reserved - (act + graph) * solokv_plan.GiB
+
+
+def _solokv_active(vllm_config: Any) -> bool:
+    """True when the served model is a registered architecture with matching SoloKV caches. Cached per process."""
+    if vllm_config is None or os.environ.get("SOLOKV_DISABLE") == "1":
+        return False
+    model_cfg = getattr(vllm_config, "model_config", None)
+    if model_cfg is None:
+        return False
+    key = (str(getattr(model_cfg, "model", "")), str(getattr(model_cfg, "revision", "")))
+    cached = _ACTIVE_STATE.get("active_for")
+    if cached is not None and cached[0] == key:
+        return bool(cached[1])
+
+    hf_cfg = getattr(model_cfg, "hf_config", None)
+    expects_solokv = bool(getattr(hf_cfg, "solokv_config", None) or getattr(hf_cfg, "solokv_caches", None) or os.environ.get("SOLOKV_CACHES"))
+    active = False
+    disc_errors: list[str] = []
+    adapter = ADAPTERS.match(model_cfg)
+    if adapter is not None:
+        tcfg = getattr(model_cfg, "hf_text_config", None) or hf_cfg
+        if _ACTIVE_STATE.get("explicit") and _ACTIVE_STATE.get("codec") is not None:
+            c: SoloKVCodec = _ACTIVE_STATE["codec"]
+            meta = {"L_fa": c.L_fa, "G": c.G, "hd": c.hd, "d_rot": c.d_rot}
+            ok, why = _fingerprint_ok(meta, tcfg)
+            if not ok:
+                _log(f"cache fingerprint mismatch ({why}); running plain vLLM.")
+            active = ok
+        else:
+            cands = _discover(model_cfg, errors=disc_errors)
+            if cands:
+                first_meta = next(iter(cands.values()))[1]
+                ok, why = _fingerprint_ok(first_meta, tcfg)
+                if ok:
+                    _ACTIVE_STATE["candidates"] = cands
+                    active = True
+                else:
+                    _log(f"cache fingerprint mismatch ({why}); running plain vLLM.")
+            elif expects_solokv:
+                cause = "; ".join(disc_errors) if disc_errors else "no `solokv_v2` .safetensors files found"
+                msg = (
+                    f"[SoloKV-vLLM] Model `{key[0]}` declares SoloKV caches (`solokv_config`/`solokv_caches`), "
+                    f"but cache discovery failed ({cause}). Set `SOLOKV_CACHES=/path/to/solokv_caches`, "
+                    f"or `SOLOKV_ALLOW_PLAIN=1` to run plain vLLM without SoloKV."
+                )
+                if os.environ.get("SOLOKV_ALLOW_PLAIN") == "1":
+                    _log(f"{cause}; SOLOKV_ALLOW_PLAIN=1 set, running plain vLLM.")
+                else:
+                    raise RuntimeError(msg)
+            elif disc_errors:
+                _log(f"cache lookup skipped ({'; '.join(disc_errors)}); running plain vLLM.")
+    _ACTIVE_STATE["active_for"] = (key, active)
+    return active
+
+
+def _resolve_layout(vllm_config: Any) -> SoloKVPagedLayout | None:
+    """Decides the tier (once) and loads only the chosen `.safetensors` file."""
+    layout: SoloKVPagedLayout | None = _ACTIVE_STATE.get("layout")
+    if not _solokv_active(vllm_config):
+        return None
+    if layout is not None:
+        return layout
+    cands: dict[str, tuple[str, dict[str, str]]] = _ACTIVE_STATE.get("candidates") or {}
+    if not cands:
+        return None
+    rows = _tier_rows(cands)
+    model_cfg = vllm_config.model_config
+    max_len = int(getattr(model_cfg, "max_model_len", 0) or solokv_plan.DEFAULT_MAX_LEN)
+    forced = None
+    try:
+        forced = solokv_plan.normalize_tier(os.environ.get("SOLOKV_TIER"))
+    except ValueError as exc:
+        _log(f"ignoring SOLOKV_TIER: {exc}")
+    avail = None
+    if forced and forced in cands:
+        tier, how = forced, "SOLOKV_TIER"
+    else:
+        if forced:
+            _log(f"SOLOKV_TIER={forced} has no cache file (have {sorted(cands)}); choosing automatically.")
+        avail = _estimate_kv_avail_bytes(vllm_config)
+        if avail is None:
+            tier = next((t for t in solokv_plan.AUTO_TIER_ORDER if t in rows), min(rows, key=lambda t: rows[t]))
+        else:
+            tier = solokv_plan.pick_tier(avail, max_len, rows)
+        how = "auto"
+    path, _meta = cands[tier]
+    codec = SoloKVCodec.from_safetensors(path)
+    layout = SoloKVPagedLayout.from_codec(codec)
+    _ACTIVE_STATE["codec"] = codec
+    _ACTIVE_STATE["layout"] = layout
+    avail_s = "n/a" if avail is None else f"{avail / solokv_plan.GiB:.2f} GiB"
+    _log(
+        f"{how} tier={tier} row={layout.row_bytes} B/tok max_len={max_len:,} kv_avail={avail_s} "
+        f"tiers={sorted(cands)} file={Path(path).name}"
+    )
+    return layout
+
+
+def _install_vllm_patches() -> bool:
     try:
         import vllm  # noqa: F401
         import vllm.model_executor.warmup.qwen4_exp_qsa_warmup as qsa_warmup_mod
@@ -1479,62 +1925,50 @@ def _install_vllm_patches() -> None:
         from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
         from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, SparseCacheRole
     except ImportError as exc:
-        v_ver = getattr(sys.modules.get("vllm"), "__version__", "not installed")
-        raise RuntimeError(
-            f"[SoloKV-vLLM] Failed to import Qwen4 QSA modules from vLLM (detected vLLM={v_ver}; "
-            f"verified compatible with `vllm==0.36.0`): {exc}"
-        ) from exc
+        if os.environ.get("SOLOKV_DEBUG") == "1" or os.environ.get("SOLOKV_CACHES") or os.environ.get("SOLOKV_TIER"):
+            v_ver = getattr(sys.modules.get("vllm"), "__version__", "not installed")
+            _log(f"Qwen4 QSA modules unavailable in vLLM={v_ver} (verified with `vllm==0.36.0`): {exc}")
+        return False
 
     # 0. On Blackwell (`sm_100+`, e.g. RTX 5090 / 5080 / RTX PRO 6000), prefer Triton WNA16 MoE over Marlin WNA16
     # to avoid vLLM 0.36's sm_120 Marlin WNA16 workspace crash on 4-bit AWQ-W4A16 checkpoints (keeps Marlin on sm_80..90).
+    # Applied only while SoloKV is active for the served model; other models keep vLLM's default backend order.
     try:
         if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 10:
             import vllm.model_executor.layers.fused_moe.oracle.int_wna16 as _wna16_mod
 
             if not getattr(_wna16_mod, "_solokv_sm100_patched", False):
                 _orig_wna16_prio = _wna16_mod._get_priority_backends
-                _wna16_mod._get_priority_backends = lambda: [
-                    b
-                    for b in _orig_wna16_prio()
-                    if b not in (_wna16_mod.WNA16MoEBackend.MARLIN, _wna16_mod.WNA16MoEBackend.BATCHED_MARLIN)
-                ]
+
+                def _solokv_wna16_prio() -> list[Any]:
+                    backends = _orig_wna16_prio()
+                    if not _solokv_active(get_current_vllm_config_or_none()):
+                        return backends
+                    return [
+                        b
+                        for b in backends
+                        if b not in (_wna16_mod.WNA16MoEBackend.MARLIN, _wna16_mod.WNA16MoEBackend.BATCHED_MARLIN)
+                    ]
+
+                _wna16_mod._get_priority_backends = _solokv_wna16_prio
                 _wna16_mod._solokv_sm100_patched = True  # type: ignore[attr-defined]
     except Exception:
         pass
 
     # 1. Patch hybrid Mamba+Attention 1-token page size calculation in AttentionBackend.customize_spec
-    # so `cache_config.block_size` and `cache_config.mamba_page_size_padded` match `layout.row_bytes` to the byte,
-    # while keeping prefix-cache block granularity <= Official 1x (1,088 tokens, 2,048 B/tok) whenever prefix caching is ON.
+    # so `cache_config.block_size` and `cache_config.mamba_page_size_padded` match `layout.row_bytes` to the byte.
+    # vLLM decouples block size from row size (e.g. 1,792-token INT4 / 3,648-token 40x blocks), so no clamp is needed.
     def _effective_spec_row_bytes(layout_obj: SoloKVPagedLayout, cache_cfg: Any) -> int:
-        if (
-            cache_cfg is not None
-            and getattr(cache_cfg, "enable_prefix_caching", False)
-            and os.environ.get("SOLOKV_ALLOW_COARSE_PREFIX_BLOCK") != "1"
-        ):
-            return max(layout_obj.row_bytes, 2048)
         return layout_obj.row_bytes
 
     orig_attn_backend_customize = AttentionBackend.customize_spec
 
     @classmethod  # type: ignore[misc]
     def _patched_base_customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
-        layout: SoloKVPagedLayout | None = _ACTIVE_STATE.get("layout")
         cfg = get_current_vllm_config_or_none()
-        if layout is not None and cfg is not None:
-            arch_name = getattr(cfg.model_config, "architecture", "")
-            if arch_name and arch_name not in (
-                "Qwen4MoeForConditionalGeneration",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4ExpForCausalLM",
-            ):
-                if not _ACTIVE_STATE.get("warned_unsupported_arch"):
-                    _ACTIVE_STATE["warned_unsupported_arch"] = True
-                    print(
-                        f"[SoloKV-vLLM Warning] Target architecture `{arch_name}` is not a Qwen4 QSA model; "
-                        f"paged vLLM hook bypassed. Use `solokv serve <model> --backend native` for general architectures.",
-                        flush=True,
-                    )
-            elif spec.state_content_bytes is None and spec.cache_role != SparseCacheRole.INDEXER:
+        layout: SoloKVPagedLayout | None = _resolve_layout(cfg) if cfg is not None else None
+        if layout is not None:
+            if spec.state_content_bytes is None and spec.cache_role != SparseCacheRole.INDEXER:
                 eff_bytes = _effective_spec_row_bytes(layout, getattr(cfg, "cache_config", None))
                 return replace(
                     spec,
@@ -1552,7 +1986,7 @@ def _install_vllm_patches() -> None:
     orig_warmup = qsa_warmup_mod.qwen4_exp_qsa_triton_warmup
 
     def _patched_qsa_warmup(worker: Any) -> None:
-        if _ACTIVE_STATE.get("layout") is None:
+        if _resolve_layout(getattr(worker, "vllm_config", None)) is None:
             return orig_warmup(worker)
         # Warm up the QSA Indexer MQA decode & gvr_2 top-k kernels.
         qsa_idx_mod = qsa_mod
@@ -1615,8 +2049,7 @@ def _install_vllm_patches() -> None:
 
     def _patched_qsa_init(self: Any, *, vllm_config: Any, config: Any, layer_id: int, **kwargs: Any) -> None:
         orig_qsa_init(self, vllm_config=vllm_config, config=config, layer_id=layer_id, **kwargs)
-        layout: SoloKVPagedLayout | None = _ACTIVE_STATE.get("layout")
-        if layout is None:
+        if not _solokv_active(vllm_config):
             self._solokv_enabled = False
             return
 
@@ -1629,12 +2062,18 @@ def _install_vllm_patches() -> None:
             self._solokv_enabled = False
             return
 
-        codec: SoloKVCodec = _ACTIVE_STATE["codec"]
-        d_half_chk = codec.d_rot // 2
+        # Header metadata only: the tier file itself is loaded later, at spec time (`_resolve_layout`).
+        codec_obj: SoloKVCodec | None = _ACTIVE_STATE.get("codec")
+        if codec_obj is not None:
+            d_rot_chk = int(codec_obj.d_rot)
+        else:
+            cands = _ACTIVE_STATE.get("candidates") or {}
+            d_rot_chk = int(next(iter(cands.values()))[1]["d_rot"]) if cands else 0
+        d_half_chk = d_rot_chk // 2
         if self.num_heads != 16 or self.head_dim != 256 or d_half_chk < 16 or (d_half_chk & (d_half_chk - 1)) != 0:
             raise NotImplementedError(
                 f"[SoloKV-vLLM] Fused QSA Triton kernels currently require num_heads=16, head_dim=256, "
-                f"and power-of-2 d_rot>=32 (got num_heads={self.num_heads}, head_dim={self.head_dim}, d_rot={codec.d_rot})."
+                f"and power-of-2 d_rot>=32 (got num_heads={self.num_heads}, head_dim={self.head_dim}, d_rot={d_rot_chk})."
             )
 
         self._solokv_enabled = True
@@ -1659,7 +2098,9 @@ def _install_vllm_patches() -> None:
     def _patched_get_kv_cache_config(self: Any, vllm_config: Any) -> Any:
         if not getattr(self, "_solokv_enabled", False):
             return orig_get_kv_cfg(self, vllm_config)
-        layout: SoloKVPagedLayout = _ACTIVE_STATE["layout"]
+        layout = _resolve_layout(vllm_config)
+        if layout is None:
+            return orig_get_kv_cfg(self, vllm_config)
         eff_bytes = _effective_spec_row_bytes(layout, getattr(vllm_config, "cache_config", None))
         spec = AttentionSpec(
             block_size=vllm_config.cache_config.block_size,
@@ -2304,12 +2745,46 @@ def _install_vllm_patches() -> None:
     QSACls.__init__ = _patched_qsa_init  # type: ignore[assignment]
     QSACls.get_kv_cache_config = _patched_get_kv_cache_config  # type: ignore[assignment]
     QSACls.forward = _patched_qsa_forward  # type: ignore[assignment]
+    return True
 
 
-def activate_from_env() -> None:
-    """vLLM general_plugins entrypoint: auto-activates in spawned EngineCore workers if `SOLOKV_VLLM_ENABLE=1`."""
-    if os.environ.get("SOLOKV_VLLM_ENABLE") == "1":
-        st_path = os.environ.get("SOLOKV_VLLM_SAFETENSORS")
-        tier = os.environ.get("SOLOKV_VLLM_TIER", "fp8")
-        if st_path and Path(st_path).exists() and not _ACTIVE_STATE["installed"]:
-            enable_solokv_vllm(st_path, tier=tier, in_process_v1=False)
+ADAPTERS = VLLMAdapterRegistry()
+ADAPTERS.register(
+    VLLMAdapter(
+        name="qwen4_qsa",
+        architectures=("Qwen4MoeForConditionalGeneration", "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
+        model_types=("qwen4_moe", "qwen4_exp"),
+        install=_install_vllm_patches,
+    )
+)
+
+
+def register() -> None:
+    """`vllm.general_plugins` entrypoint, run by vLLM in every process.
+
+    Installs the SoloKV hooks for every registered architecture whose vLLM modules import. The hooks
+    stay inert unless the served model matches an adapter and ships `solokv_v2` caches with a matching
+    fingerprint, so non-SoloKV models run unchanged. Never raises.
+
+    Optional overrides: `SOLOKV_DISABLE=1`, `SOLOKV_TIER=<tier>`, `SOLOKV_CACHES=<dir|file|repo>`.
+    Legacy: `SOLOKV_VLLM_ENABLE=1` + `SOLOKV_VLLM_SAFETENSORS=<file>` pins one tier file.
+    """
+    if os.environ.get("SOLOKV_DISABLE") == "1" or _ACTIVE_STATE["installed"]:
+        return
+    try:
+        _ACTIVE_STATE["installed"] = bool(ADAPTERS.install_all())
+        if not _ACTIVE_STATE["installed"]:
+            return
+        if os.environ.get("SOLOKV_VLLM_ENABLE") == "1":
+            st_path = os.environ.get("SOLOKV_VLLM_SAFETENSORS")
+            if st_path and Path(st_path).exists():
+                codec = SoloKVCodec.from_safetensors(st_path)
+                _ACTIVE_STATE["codec"] = codec
+                _ACTIVE_STATE["layout"] = SoloKVPagedLayout.from_codec(codec)
+                _ACTIVE_STATE["explicit"] = True
+    except Exception as exc:
+        _log(f"plugin disabled ({exc}); running plain vLLM.")
+
+
+# Backwards-compatible name of the old entrypoint.
+activate_from_env = register

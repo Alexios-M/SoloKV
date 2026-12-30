@@ -1,27 +1,40 @@
-"""SoloKV — Official Cross-Layer Shared KV Caching Library and Inference Runtime."""
+"""SoloKV: official DELOS cross-layer shared KV caching library and inference runtime.
 
-from .backbone import SoloKVBackbone
-from .calibrate import calibrate_solokv_codec
-from .codec import SoloKVCodec, fit_solokv_codec
-from .engine import SoloKVEngine, mount_solokv
-from .eval_fidelity import (
-    evaluate_fidelity_suite,
-    evaluate_passkey_retrieval,
-)
-from .vllm_plugin import SoloKVPagedLayout, enable_solokv_vllm
+Imports are lazy so `solokv serve` (and the vLLM plugin entrypoint) start without importing torch.
+"""
+from __future__ import annotations
+
+import importlib
+from typing import Any
 
 __version__ = "0.2.0"
 
-__all__ = [
-    "__version__",
-    "SoloKVBackbone",
-    "SoloKVCodec",
-    "SoloKVEngine",
-    "SoloKVPagedLayout",
-    "calibrate_solokv_codec",
-    "enable_solokv_vllm",
-    "evaluate_fidelity_suite",
-    "evaluate_passkey_retrieval",
-    "fit_solokv_codec",
-    "mount_solokv",
-]
+_LAZY: dict[str, str] = {
+    "SoloKVBackbone": ".backbone",
+    "calibrate_solokv_codec": ".calibrate",
+    "SoloKVCodec": ".codec",
+    "fit_solokv_codec": ".codec",
+    "sanitize_model_id": ".codec",
+    "SoloKVEngine": ".engine",
+    "mount_solokv": ".engine",
+    "SoloKVPagedLayout": ".vllm_plugin",
+    "enable_solokv_vllm": ".vllm_plugin",
+    "plan_serve": ".plan",
+    "pick_tier": ".plan",
+    "InsufficientMemoryError": ".plan",
+}
+
+__all__ = ["__version__", *sorted(_LAZY)]
+
+
+def __getattr__(name: str) -> Any:
+    mod = _LAZY.get(name)
+    if mod is None:
+        raise AttributeError(f"module 'solokv' has no attribute {name!r}")
+    value = getattr(importlib.import_module(mod, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY))
