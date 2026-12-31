@@ -203,6 +203,7 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 | 推理引擎 / 后端 | 测试硬件与系统 | 模型与挂载档位 | 实测上下文与内存收益 | 社区作者与报告 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Basalt**（`qwen4exp` Blackwell CUDA，社区实验移植） | Windows 11 · RTX 5080 16 GB + 64 GB 内存 | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K（512K）满上下文跑通** · 两轮密码召回全通过 · 进程工作集内存 **`28.58 GiB → 18.00 GiB`（直降 `10.59 GiB`）** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+| **Radiance / Brilliance**（`qwen4exp` AMD ROCm/HIP，社区实验移植） | Windows 11 · AMD RX 7900 XT 20 GB（`gfx1100`，ROCm 10.2） | `Qwen4-35B-A3B` + `SoloKV-INT4`（原生支持全部四档） | **500K 上下文解码达 `114.8 tok/s`**（接近原生 4-bit KV 的 `122.4 tok/s`）· 30K/500K A/B 与 5/5 `ctest` 通过 | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
 
 欢迎社区开发者通过 GitHub Issue 分享面向 `llama.cpp`、`SGLang`、`Basalt`、AMD ROCm/HIP 及 Apple Silicon 的第三方引擎适配与各显卡实测报告。
 

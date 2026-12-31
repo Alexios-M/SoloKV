@@ -206,6 +206,7 @@ SoloKV separates portable `.safetensors` shared-KV subspace weights from engine-
 | Runtime / Engine | Hardware & OS | Model & Tier | Verified Context & Measured Impact | Contributor & Report |
 | :--- | :--- | :--- | :--- | :--- |
 | **Basalt** (`qwen4exp` Blackwell CUDA, experimental) | Windows 11 · RTX 5080 16 GB + 64 GB RAM | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K (512K) context verified** · 2-turn passkey recall passed · host working-set RAM reduced **`28.58 GiB → 18.00 GiB` (`-10.59 GiB`)** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+| **Radiance / Brilliance** (`qwen4exp` AMD ROCm/HIP, experimental) | Windows 11 · AMD RX 7900 XT 20 GB (`gfx1100`, ROCm 10.2) | `Qwen4-35B-A3B` + `SoloKV-INT4` (all 4 tiers supported) | **500K context decode `114.8 tok/s`** (vs `122.4 tok/s` native 4-bit KV) · 30K/500K A/B & 5/5 `ctest` passed | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
 
 Community engine ports and hardware measurement reports (including `llama.cpp`, `SGLang`, `Basalt`, AMD ROCm/HIP, and Apple Silicon MLX/Metal) are welcome via GitHub Issues.
 
