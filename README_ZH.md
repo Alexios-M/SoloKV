@@ -23,6 +23,7 @@
   <a href="https://huggingface.co/solokv"><img src="https://img.shields.io/badge/Hugging%20Face-solokv-f59e0b?style=flat-square" alt="Hugging Face"></a>
   <a href="https://github.com/vllm-project/vllm"><img src="https://img.shields.io/badge/vLLM-%E2%89%A5%200.36-2563eb?style=flat-square" alt="vLLM"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square" alt="License"></a>
+  <a href="https://ifdian.net/a/1024M"><img src="https://img.shields.io/badge/%E7%88%B1%E5%8F%91%E7%94%B5-1024M-946ce6?style=flat-square" alt="爱发电"></a>
 </p>
 
 <p><a href="README.md">English</a> · <strong>简体中文</strong></p>
