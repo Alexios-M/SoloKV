@@ -13,6 +13,7 @@
   <a href="#quick-start">Quick Start</a> ·
   <a href="#flagship-release--qwen4-35b-a3b">Qwen4-35B-A3B</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
+  <a href="#community-ecosystem--hardware-reports">Ecosystem</a> ·
   <a href="#supported-architectures--contributing">Architectures</a> ·
   <a href="#citation">Citation</a>
 </p>
@@ -23,6 +24,7 @@
   <a href="https://modelscope.cn/profile/MyagentGPT"><img src="https://img.shields.io/badge/ModelScope-MyagentGPT-4f46e5?style=flat-square" alt="ModelScope"></a>
   <a href="https://github.com/vllm-project/vllm"><img src="https://img.shields.io/badge/vLLM-%E2%89%A5%200.36-2563eb?style=flat-square" alt="vLLM"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-475569?style=flat-square" alt="License"></a>
+  <a href="https://ifdian.net/a/1024M"><img src="https://img.shields.io/badge/Afdian%20%2F%20%E7%88%B1%E5%8F%91%E7%94%B5-1024M-946ce6?style=flat-square" alt="Afdian / 爱发电"></a>
 </p>
 
 <p><strong>English</strong> · <a href="README_ZH.md">简体中文</a></p>
@@ -191,6 +193,24 @@ Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and 
 
 ---
 
+## Community Ecosystem & Hardware Reports
+
+SoloKV separates portable `.safetensors` shared-KV subspace weights from engine-specific attention kernels, allowing third-party C++/CUDA runtimes to mount the same calibrated projections alongside official backends:
+
+### Official Runtimes
+- **vLLM 0.36+ (`vllm.general_plugins`)**: Zero-patch paged dual-path prefill, matrix-absorbed decode, automatic prefix caching, and native MTP (`RTX 30 / 40 / 50`, `A100`, `L4`, `H100`, Blackwell).
+- **PyTorch & Triton (`SoloKVEngine` / `solokv fit`)**: Reference cross-layer shared-KV runtime and offline subspace extraction / calibration pipeline.
+
+### Community Engine Ports & Hardware Benchmarks
+
+| Runtime / Engine | Hardware & OS | Model & Tier | Verified Context & Measured Impact | Contributor & Report |
+| :--- | :--- | :--- | :--- | :--- |
+| **Basalt** (`qwen4exp` Blackwell CUDA, experimental) | Windows 11 · RTX 5080 16 GB + 64 GB RAM | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K (512K) context verified** · 2-turn passkey recall passed · host working-set RAM reduced **`28.58 GiB → 18.00 GiB` (`-10.59 GiB`)** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+
+Community engine ports and hardware measurement reports (including `llama.cpp`, `SGLang`, `Basalt`, AMD ROCm/HIP, and Apple Silicon MLX/Metal) are welcome via GitHub Issues.
+
+---
+
 ## Supported Architectures & Contributing
 
 Single-slot cross-layer shared KV caching is naturally suited to modern hybrid architectures that interleave linear, recurrent, or sparse layers with global attention across dense and MoE backbones, while `solokv fit` also supports subspace extraction on standard full-attention transformers:
@@ -204,7 +224,7 @@ Single-slot cross-layer shared KV caching is naturally suited to modern hybrid a
 
 Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged or tensor-parallel runtime integrations across vLLM, SGLang, and llama.cpp. More Official SoloKV Native Models are in active preparation.
 
-For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com).
+For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com). If you would like to support ongoing multi-architecture calibration and open-source compute costs, you can also sponsor the project on [Afdian (爱发电)](https://ifdian.net/a/1024M).
 
 ---
 

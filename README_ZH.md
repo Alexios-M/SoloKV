@@ -13,6 +13,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#首发旗舰适配--qwen4-35b-a3b">Qwen4-35B-A3B</a> ·
   <a href="#实测数据">实测数据</a> ·
+  <a href="#社区生态与硬件实测">社区生态</a> ·
   <a href="#架构支持与社区贡献">架构支持</a> ·
   <a href="#引用说明">引用说明</a>
 </p>
@@ -34,7 +35,7 @@
 
 ## 项目概览
 
-**SoloKV** 是论文 ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***（预印本编号：[DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)）的官方开源通用缓存库与推理运行时。**无需任何后训练改写权重、不做滑动窗口截断、无需分块多层缓冲**，SoloKV 在冻结的预训练模型上解耦各层 RoPE 位置相位与矩阵吸收内容投影，离线提取轻量化 `.safetensors` 跨层子空间权重，从第 1 个词元起即将全模型多层注意力 KV 归并至唯一一份全局单槽共享缓存，100% 完整保留全部历史上下文。
+**SoloKV** 是论文 ***DELOS: Depth-Independent KV Caching for Pretrained Language Models***（预印本编号：[DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)）的官方开源通用缓存库与推理运行时。**无需任何后训练改写权重、不做滑动窗口截断、无需分块多层缓冲**，SoloKV 在冻结的预训练模型上解耦各层 RoPE 位置相位与矩阵吸收内容投影，离线提取轻量化 `.safetensors` 跨层子空间权重，从第 1 个 Token 起即将全模型多层注意力 KV 归并至唯一一份全局单槽共享缓存，100% 完整保留全部历史上下文。
 
 <div align="center">
 <picture>
@@ -47,7 +48,7 @@
 
 - **通用离线共享 KV 提取（`solokv fit`）**：从冻结预训练权重中离线提取 5× BF16、10× FP8、20× INT4 与 40× Extreme 四档 `.safetensors` 单槽投影权重（闭式提取约 1–2 分钟，开启 `--calibrate` 轻量校准约 2–5 分钟），全程不改动原模型任何参数。
 - **零风险按需加载与即时复原**：可直接将轻量共享投影权重按需加载至本地现有模型运行，无需在磁盘上重复存储数十 GB 权重；停止服务即可 100% 恢复原模型原始逐层状态。
-- **支持双路径预填充与原生 MTP 的 vLLM 零入侵插件**：通过 `vllm.general_plugins` 标准入口点接入 vLLM 0.36+，无需修改 vLLM 源码或编译定制 C++ 分支，集成在线 Softmax 预填充、矩阵吸收解码、自动前缀缓存与多词元投机解码，兼容 NVIDIA Ampere、Ada、Hopper 与 Blackwell 架构显卡。
+- **支持双路径预填充与原生 MTP 的 vLLM 零入侵插件**：通过 `vllm.general_plugins` 标准入口点接入 vLLM 0.36+，无需修改 vLLM 源码或编译定制 C++ 分支，集成在线 Softmax 预填充、矩阵吸收解码、自动前缀缓存与多 Token 投机解码，兼容 NVIDIA Ampere、Ada、Hopper 与 Blackwell 架构显卡。
 - **PyTorch 与 Triton 独立运行时**：提供 `mount_solokv` 与 `SoloKVEngine` 通用接口，便于新模型离线校准与跨架构实验。
 
 ---
@@ -107,7 +108,7 @@ solokv serve /你的本地模型路径 --caches MyagentGPT/Qwen4-35B-A3B-SoloKV-
 
 - **权重格式兼容与 Windows WSL2 内存提示**：原生兼容 Hugging Face / vLLM 的 `.safetensors` 权重（`BF16`、`FP8`、`INT8`、`AWQ`、`GPTQ`、`compressed-tensors`）；`GGUF`（`llama.cpp` / `Ollama`）与 `bitsandbytes` NF4 暂无法由 vLLM Qwen4 MoE 后端直接加载（欢迎共建 `llama.cpp` / `SGLang` 适配）。若为重度微调衍生版，可用 `solokv fit --calibrate` 约 2–5 分钟（闭式约 1–2 分钟）重新提取匹配投影。Windows WSL2 默认仅分配宿主机 50% 内存，运行 `Qwen4-35B-A3B`（尤其 12–16 GB 开启 `--offload` 时）请在 `%UserProfile%\.wslconfig` 中设置 `[wsl2]` → `memory=48GB` 后执行 `wsl --shutdown`。
 - **前缀缓存默认开启**：全档位默认启用自动前缀缓存，命中率与原版模型一致；在 32 GB 单卡同时轮询 8 × 48K 多路编程会话时，回访命中率达 **99.3%**，响应延迟由 5.62 秒降至 0.22 秒。
-- **原生 `--mtp` 使用建议**：多词元投机解码在 1–8 路交互对话与编程 Agent 场景下可提速 40%–85%（约增加 2.1 GiB 草稿层显存；32 GB+ 显卡推荐开启，在 24 GB 紧张显存或 `--offload` 模式下 `solokv serve` 会自动关闭以防 OOM）。
+- **原生 `--mtp` 使用建议**：多 Token 投机解码在 1–8 路交互对话与编程 Agent 场景下可提速 40%–85%（约增加 2.1 GiB 草稿层显存；32 GB+ 显卡推荐开启，在 24 GB 紧张显存或 `--offload` 模式下 `solokv serve` 会自动关闭以防 OOM）。
 
 ### 3. 适配自定义微调权重与其他架构
 
@@ -155,8 +156,8 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 | 硬件环境 / 规模 | 原生 10 层 KV | SoloKV 单槽共享 KV | 实际部署收益 |
 | :--- | :---: | :---: | :--- |
 | **1M 上下文 KV 显存占用** | 20.00 GB（NVFP4 约 8.0 GB） | **1.15 GB（20×）· 0.56 GB（40×）** | **较 NVFP4 再省 7×–14×，通吃 RTX 30 / 40 / 50+** |
-| **24 GiB 显卡** · RTX 3090 / 4090 | 上限 40K（64K+ 显存溢出） | **167K – 398K 词元池** | **单张 24 GB 显卡直接解锁 166K – 256K+ 长上下文** |
-| **32 GiB 显卡** · RTX 5090 | 0.42M（仅 1 × 256K） | **3.81M – 5.71M 词元池** | **并发常驻 14–16 × 256K · 支持 8 × 48K 多会话缓存** |
+| **24 GiB 显卡** · RTX 3090 / 4090 | 上限 40K（64K+ 显存溢出） | **167K – 398K Token 池** | **单张 24 GB 显卡直接解锁 166K – 256K+ 长上下文** |
+| **32 GiB 显卡** · RTX 5090 | 0.42M（仅 1 × 256K） | **3.81M – 5.71M Token 池** | **并发常驻 14–16 × 256K · 支持 8 × 48K 多会话缓存** |
 
 ### 2. 长文本检索、分布保真度与吞吐表现 · `Qwen/Qwen4-35B-A3B-FP8`
 
@@ -164,7 +165,7 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 | :--- | :---: | :---: | :---: |
 | **8K–256K 多干扰项大海捞针（25 组）** | 100%（25/25） | **100%（25/25）** | **100%（25/25）** |
 | **自回归困惑度 PPL** | 3.08 | **3.02** | **3.05** |
-| **Top-5 词元重合率 / 逐步 KL 散度** | — | **99.2% / 0.027** | **99.5% / 0.029** |
+| **Top-5 Token 重合率 / 逐步 KL 散度** | — | **99.2% / 0.027** | **99.5% / 0.029** |
 | **长文本预填充速度（64K）** | 27.4K tok/s | **27.8K tok/s** | **28.2K tok/s** |
 | **分页批处理解码吞吐（`B=32`）** | 1,427 tok/s | **1,475 tok/s** | **1,474 tok/s** |
 
@@ -175,9 +176,9 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 
 <br>
 
-5×、10×、20×、40× 四档分别对应 Qwen4 全部 10 层注意力 KV 的 16-bit、8-bit、4-bit 与半宽 4-bit 单槽共享表示（`20,480 B → 1,180 B / 576 B`，已含分组缩放因子与高精度旋转位置通道）。Qwen4 轻量的 `QSAIndexer` 索引键与 30 层 `GatedDeltaNet` 线性状态缓冲区保持原样，使 32 GiB 单卡端到端 vLLM 混合词元池从 `0.42M` 扩容至 `3.81M–5.71M`（`9.1×–13.6×`）。`Top-5 重合率` 指原模型 Top-1 预测词元落入 SoloKV Top-5 候选内的命中率：
+5×、10×、20×、40× 四档分别对应 Qwen4 全部 10 层注意力 KV 的 16-bit、8-bit、4-bit 与半宽 4-bit 单槽共享表示（`20,480 B → 1,180 B / 576 B`，已含分组缩放因子与高精度旋转位置通道）。Qwen4 轻量的 `QSAIndexer` 索引键与 30 层 `GatedDeltaNet` 线性状态缓冲区保持原样，使 32 GiB 单卡端到端 vLLM 混合 Token 池从 `0.42M` 扩容至 `3.81M–5.71M`（`9.1×–13.6×`）。`Top-5 重合率` 指原模型 Top-1 预测 Token 落入 SoloKV Top-5 候选内的命中率：
 
-| 档位 | 压缩档位 | 每词元原始字节数 | 128K 常驻体积 | 1M 常驻体积 | 自回归 PPL | Top-1 一致率 | Top-5 重合率 | 逐步 KLD |
+| 档位 | 压缩档位 | 每 Token 原始字节数 | 128K 常驻体积 | 1M 常驻体积 | 自回归 PPL | Top-1 一致率 | Top-5 重合率 | 逐步 KLD |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | 原生 10 层 KV | 1× | 20,480 B | 2.50 GB | 20.00 GB | 3.0807 | — | — | — |
 | `SoloKV-BF16` | 5× | 4,096 B | 512 MB | 4.00 GB | 3.0573 | 93.6% | 99.3% | 0.0247 |
@@ -186,6 +187,24 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 | `SoloKV-Extreme` | 40× | 576 B | 72 MB | 0.56 GB | 3.0845 | 91.9% | 98.9% | 0.0369 |
 
 </details>
+
+---
+
+## 社区生态与硬件实测
+
+SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，第三方 C++/CUDA 引擎可直接接入同一套预校准投影权重：
+
+### 官方原生运行时
+- **vLLM 0.36+（`vllm.general_plugins`）**：零源码侵入分页双路径预填充、矩阵吸收解码、自动前缀缓存与原生 MTP（支持 `RTX 30 / 40 / 50`、`A100`、`L4`、`H100` 及 Blackwell）。
+- **PyTorch & Triton（`SoloKVEngine` / `solokv fit`）**：跨架构参考推理运行时与冻结主干离线提取校准管线。
+
+### 社区第三方引擎移植与硬件实测
+
+| 推理引擎 / 后端 | 测试硬件与系统 | 模型与挂载档位 | 实测上下文与内存收益 | 社区作者与报告 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Basalt**（`qwen4exp` Blackwell CUDA，社区实验移植） | Windows 11 · RTX 5080 16 GB + 64 GB 内存 | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K（512K）满上下文跑通** · 两轮密码召回全通过 · 进程工作集内存 **`28.58 GiB → 18.00 GiB`（直降 `10.59 GiB`）** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+
+欢迎社区开发者通过 GitHub Issue 分享面向 `llama.cpp`、`SGLang`、`Basalt`、AMD ROCm/HIP 及 Apple Silicon 的第三方引擎适配与各显卡实测报告。
 
 ---
 
@@ -202,7 +221,7 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 
 更多主流开源模型的 SoloKV 官方原生版本正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 共享权重适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp 的分页与多卡并行后端集成。
 
-如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。
+如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。如果愿意支持项目持续推进更多模型架构校准与开源算力开销，也欢迎通过 [爱发电（1024M）](https://ifdian.net/a/1024M) 赞助支持。
 
 ---
 
