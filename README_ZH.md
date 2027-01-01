@@ -222,11 +222,11 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 | 架构类型 | 代表模型家族 | 离线单槽提取（`solokv fit`） | 推理运行时支持 |
 | :--- | :--- | :---: | :---: |
 | **混合交替注意力 · 官方成品发布** | Qwen4-35B-A3B、Qwen3.8-Flash-Next（125B-A5B） | 已发布官方四档预校准权重 | vLLM 0.36+ 分页双路径 + MTP · 原生 `llama.cpp / GGUF` |
-| **混合线性与分组注意力家族** | Qwen4 系列、Qwen3-Next、Kimi Linear、MiniMax、Nemotron-H、Jamba | 已支持（`--calibrate`） | PyTorch / Triton `SoloKVEngine` · 欢迎共建 vLLM 适配 |
-| **稀疏与潜空间混合注意力** | GLM-5 系列、DeepSeek 系列 | 开放潜空间子空间接口 PR | 欢迎社区共建算子接入 |
+| **混合线性与分组注意力家族** | Qwen4 系列、Qwen3-Next、Kimi Linear、MiniMax、Nemotron-H、Jamba | 已支持（`--calibrate`） | PyTorch / Triton `SoloKVEngine` · 欢迎独立引擎移植 |
+| **稀疏与潜空间混合注意力** | GLM-5 系列、DeepSeek 系列 | 规划中（潜空间子空间扩展） | 欢迎独立社区引擎移植 |
 | **标准深层全注意力模型** | Llama、Mistral、Gemma、Qwen3 稠密系列 | 已支持（可扩展多槽分组共享） | PyTorch / Triton `SoloKVEngine` |
 
-更多主流开源模型的 SoloKV 官方原生版本正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 共享权重适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp、Strata、MLX 等引擎的后端集成。面向开发者与 AI 编程助手（Claude Code / Cursor / Codex）的跨架构、跨引擎通用移植规范与黄金对拍脚本详见 [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md)、[`AGENTS.md`](AGENTS.md) 与 [`scripts/verify_reference.py`](scripts/verify_reference.py)。
+欢迎通过 GitHub Issue 提交硬件实测报告、新模型适配需求，或分享面向 vLLM、SGLang、llama.cpp、Strata、Basalt、ROCm/HIP、MLX 等引擎的独立社区移植与衍生仓库（将第一时间收录展示至上方「社区生态」列表）。在当前论文推进周期内，SoloKV 核心仓库暂由作者本人独立维护以保持署名与代码溯源清晰，待后续阶段再逐步开放社区协同维护与直接 PR 合入。面向开发者与 AI 编程助手（Claude Code / Cursor / Codex）构建独立移植的跨架构、跨引擎通用规范与黄金对拍脚本详见 [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md)、[`AGENTS.md`](AGENTS.md) 与 [`scripts/verify_reference.py`](scripts/verify_reference.py)。更多主流开源模型的 SoloKV 官方原生版本正在持续推进中。
 
 如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。如果愿意支持项目持续推进更多模型架构校准与开源算力开销，也欢迎通过 [爱发电（1024M）](https://ifdian.net/a/1024M) 赞助支持。
 
