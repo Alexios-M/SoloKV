@@ -1327,7 +1327,58 @@ def run_all_tests() -> None:
         flush=True,
     )
 
-    print("\n[ALL 8/8 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
+    # 9. GGUF export/embed (incl. split.tensors.count), Qwen3.8-Flash-Next TP planner & v0.3 CLI aliases
+    print("[TEST 9/9] Verifying GGUF export/embed round-trip, Qwen3.8-Flash-Next TP planner & v0.3 CLI aliases...", flush=True)
+    import numpy as np
+    from solokv import embed_solokv_into_gguf, export_safetensors_to_gguf
+    from solokv.cli import _extract_tp_size, build_parser as _bp9, resolve_model_ref as _rmr9
+    from solokv.gguf_export import _GGML_TYPE_F16, _parse_gguf_v3_layout, _write_gguf_v3
+    from solokv.plan import Hardware as _HW9, load_model_info as _lmi9, plan_serve as _ps9
+
+    assert _rmr9("flash-next", "hf") == ("solokv/Qwen3.8-Flash-Next-SoloKV-FP8", "hf")
+    assert _rmr9("flash-next-gguf", "ms") == ("MyagentGPT/Qwen3.8-Flash-Next-SoloKV-GGUF", "ms")
+    assert _rmr9("gguf", "hf") == ("solokv/Qwen4-35B-A3B-SoloKV-GGUF", "hf")
+    assert _extract_tp_size(["--tensor-parallel-size", "2"]) == 2
+    assert _extract_tp_size(["-tp=4"]) == 4
+
+    fn_info = _lmi9("solokv/Qwen3.8-Flash-Next-SoloKV-FP8")
+    assert fn_info.gpu_weight_gib == 98.5 and fn_info.cpu_weight_gib == 47.0, fn_info
+    sp_tp2 = _ps9(
+        "solokv/Qwen3.8-Flash-Next-SoloKV-FP8",
+        hw=_HW9(gpu_free_gib=78.0, gpu_total_gib=80.0, ram_avail_gib=128.0),
+        tp_size=2,
+    )
+    assert sp_tp2.profile == "full" and sp_tp2.measured["tp_size"] == 2 and sp_tp2.measured["gpu_weight_gib"] == 49.25
+
+    p9 = _bp9()
+    assert p9.parse_args(["export-gguf", "a.safetensors", "-o", "b.gguf"]).cmd == "export-gguf"
+    assert p9.parse_args(["embed-gguf", "base.gguf", "tier.gguf", "-o", "out.gguf"]).cmd == "embed-gguf"
+
+    with tempfile.TemporaryDirectory(prefix="solokv_gguf_test_") as gdir:
+        groot = Path(gdir)
+        st_path = groot / "solokv_int4.safetensors"
+        codec_ref.save_safetensors(st_path)
+        sc_path = export_safetensors_to_gguf(st_path, groot / "solokv_int4.gguf")
+        al_s, kv_s, tens_s, _ = _parse_gguf_v3_layout(sc_path)
+        kv_map = {k: (vt, rv) for k, vt, rv in kv_s}
+        exp_t = (6 if codec_ref.d_nope > 0 else 4) * codec_ref.L_fa
+        assert al_s == 32 and "solokv.l_fa" in kv_map and len(tens_s) == exp_t
+
+        base_gguf = groot / "dummy-00001-of-00004.gguf"
+        _write_gguf_v3(
+            base_gguf,
+            [("str", "general.architecture", "qwen4exp"), ("u32", "split.no", 0), ("u32", "split.count", 4), ("u32", "split.tensors.count", 100)],
+            [("dummy.weight", np.zeros((4, 8), dtype=np.float16), _GGML_TYPE_F16)],
+        )
+        emb_gguf = embed_solokv_into_gguf(base_gguf, sc_path, groot / "embedded-00001-of-00004.gguf")
+        _, kv_e, tens_e, _ = _parse_gguf_v3_layout(emb_gguf)
+        kv_e_map = {k: (vt, rv) for k, vt, rv in kv_e}
+        import struct as _st9
+        assert _st9.unpack("<I", kv_e_map["split.tensors.count"][1])[0] == 100 + len(tens_s)
+        assert len(tens_e) == 1 + len(tens_s)
+    print("  -> GGUF export/embed, split.tensors.count update, Qwen3.8-Flash-Next TP planner & CLI aliases ALL PASSED.", flush=True)
+
+    print("\n[ALL 9/9 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
 
 
 if __name__ == "__main__":

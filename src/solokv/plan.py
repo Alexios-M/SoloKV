@@ -47,7 +47,13 @@ QWEN4_35B_WEIGHTS: dict[str, tuple[float, float]] = {
     "fp8": (33.20, 21.30),   # FP8 (~56.0 GiB on disk)
     "bf16": (68.50, 36.00),  # BF16 (~106.1 GiB on disk)
 }
+QWEN3_8_FLASH_NEXT_WEIGHTS: dict[str, tuple[float, float]] = {
+    "int4": (62.00, 29.00),
+    "fp8": (98.50, 47.00),
+    "bf16": (196.00, 56.00),
+}
 OFFICIAL_NAME_RE = re.compile(r"qwen4-35b-a3b", re.IGNORECASE)
+FLASH_NEXT_NAME_RE = re.compile(r"qwen3\.8-flash-next", re.IGNORECASE)
 
 ACTIVATION_GIB: dict[str, float] = {"full": 1.3, "lean": 1.1, "eager": 1.1, "offload": 1.1}
 GRAPH_GIB: dict[str, float] = {"full": 1.58, "lean": 0.22, "eager": 0.0, "offload": 0.22}
@@ -326,6 +332,42 @@ def _detect_qwen4_35b_variant(model: str, cfg: Mapping[str, Any] | None, disk_gi
     return "int4"
 
 
+def _detect_qwen3_8_flash_next_variant(model: str, cfg: Mapping[str, Any] | None, disk_gib: float | None) -> str | None:
+    """Identifies Qwen3.8-Flash-Next (125B-A5B, 48L, 12 QSA layers) variant (`int4`, `fp8`, or `bf16`)."""
+    name_match = bool(FLASH_NEXT_NAME_RE.search(model)) or bool(FLASH_NEXT_NAME_RE.search(str((cfg or {}).get("_name_or_path", ""))))
+    arch_match = False
+    if cfg:
+        archs = [str(a) for a in (cfg.get("architectures") or [])]
+        tc = cfg.get("text_config") or cfg
+        arch_match = (
+            "Qwen4ExpForConditionalGeneration" in archs
+            and tc.get("num_hidden_layers") == 48
+            and tc.get("hidden_size") == 2560
+        )
+    if not (name_match or arch_match):
+        return None
+    if disk_gib is not None:
+        if disk_gib < 110.0:
+            return "int4"
+        if disk_gib < 200.0:
+            return "fp8"
+        return "bf16"
+    if cfg is not None:
+        qcfg = cfg.get("quantization_config") or {}
+        if qcfg:
+            qs = str(qcfg).lower()
+            if "fp8" in qs and not any(tok in qs for tok in ("pack-quantized", "awq", "gptq", "'num_bits': 4", '"num_bits": 4')):
+                return "fp8"
+            return "int4"
+        return "bf16"
+    ml = model.lower()
+    if any(tok in ml for tok in ("int4", "awq", "gptq", "w4a16", "4bit", "4-bit")):
+        return "int4"
+    if "bf16" in ml:
+        return "bf16"
+    return "fp8"
+
+
 def load_model_info(model: str, solokv_config: Mapping[str, Any] | None = None) -> ModelInfo:
     root = Path(model).expanduser()
     cfg = _read_json(root / "config.json") if root.is_dir() else _read_json(_cached_hub_file(model, "config.json"))
@@ -351,6 +393,11 @@ def load_model_info(model: str, solokv_config: Mapping[str, Any] | None = None) 
         gpu_w, cpu_w = QWEN4_35B_WEIGHTS[q4_var]
         return ModelInfo(model, gpu_w, cpu_w, int(max_pos) if max_pos else DEFAULT_MAX_LEN,
                          True if cfg is None else multimodal, f"qwen4-35b-a3b ({q4_var})", is_gguf=is_gguf, is_bnb=is_bnb)
+    fn_var = _detect_qwen3_8_flash_next_variant(model, cfg, disk_size)
+    if fn_var is not None:
+        gpu_w, cpu_w = QWEN3_8_FLASH_NEXT_WEIGHTS[fn_var]
+        return ModelInfo(model, gpu_w, cpu_w, int(max_pos) if max_pos else DEFAULT_MAX_LEN,
+                         True if cfg is None else multimodal, f"qwen3.8-flash-next ({fn_var})", is_gguf=is_gguf, is_bnb=is_bnb)
     if disk_size is not None:
         return ModelInfo(model, disk_size, 0.0, int(max_pos) if max_pos else None, multimodal, "checkpoint size", is_gguf=is_gguf, is_bnb=is_bnb)
     return ModelInfo(model, None, 0.0, int(max_pos) if max_pos else None, multimodal, "unknown", is_gguf=is_gguf, is_bnb=is_bnb)
@@ -478,6 +525,7 @@ def plan_serve(
     allow_offload: bool = False,
     cpu_offload_gib: float | None = None,
     mtp: bool = False,
+    tp_size: int = 1,
 ) -> ServePlan:
     """Chooses `full` -> `lean` -> `eager` -> `offload`, or raises `InsufficientMemoryError`.
 
@@ -488,14 +536,16 @@ def plan_serve(
       `MemAvailable >= cpu_weight + offload + 4 GiB`.
     - When `mtp=True`, accounts for ~2.1 GiB MTP draft weights and automatically disables MTP on
       tight VRAM or PCIe CPU-offload setups rather than crashing with CUDA OOM.
+    - When `tp_size > 1`, divides per-rank GPU weight footprint across `tp_size` GPUs.
     """
     hw = hw or probe_hardware()
     info = load_model_info(model, solokv_config)
     if info.is_gguf:
         raise InsufficientMemoryError(
             f"[SoloKV] Detected a GGUF checkpoint (`{model}`).\n"
-            "  SoloKV v0.2 runs on Hugging Face / vLLM `.safetensors` checkpoints (BF16, FP8, INT8, AWQ, GPTQ, compressed-tensors) via vLLM >= 0.36.\n"
-            "  GGUF / llama.cpp / Ollama files cannot be served directly here yet. For 12-32 GB GPUs, use a 4-bit safetensors checkpoint or `solokv/Qwen4-35B-A3B-SoloKV-INT4`."
+            "  `solokv serve` launches vLLM >= 0.36 for Hugging Face `.safetensors` checkpoints (BF16, FP8, AWQ, GPTQ, compressed-tensors).\n"
+            "  To run GGUF natively with SoloKV single-slot KV caching, use SoloKV's `llama.cpp` runtime (see `integrations/llama.cpp/README.md`):\n"
+            f"    llama-server -m {model} [--solokv-caches solokv_int4.gguf] -c 262144 -ngl 99"
         )
     if info.is_bnb:
         raise InsufficientMemoryError(
@@ -511,13 +561,15 @@ def plan_serve(
     forced_len = None if (max_len is None or str(max_len).lower() == "auto") else int(max_len)
     target_len = forced_len or int(min(info.max_position or DEFAULT_MAX_LEN, DEFAULT_MAX_LEN))
     lm_only = ["--language-model-only"] if info.multimodal else []
+    tp = max(1, int(tp_size or 1))
+    per_gpu_w = (info.gpu_weight_gib / float(tp)) if (info.gpu_weight_gib is not None and tp > 1) else info.gpu_weight_gib
     measured = {
         "gpu_free_gib": hw.gpu_free_gib, "gpu_total_gib": hw.gpu_total_gib, "ram_avail_gib": hw.ram_avail_gib,
-        "gpu_weight_gib": info.gpu_weight_gib, "cpu_weight_gib": info.cpu_weight_gib, "weights_source": info.source,
+        "gpu_weight_gib": per_gpu_w, "cpu_weight_gib": info.cpu_weight_gib, "weights_source": info.source, "tp_size": tp,
     }
 
     if hw.gpu_free_gib is None or hw.gpu_total_gib is None:
-        raise _refusal(hw, info, info.gpu_weight_gib or 0.0, info.cpu_weight_gib, "no NVIDIA GPU detected (`nvidia-smi` failed).", False)
+        raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib, "no NVIDIA GPU detected (`nvidia-smi` failed).", False)
 
     real_total = hw.gpu_real_total_gib or hw.gpu_total_gib
     util = compute_util(hw.gpu_free_gib, hw.gpu_total_gib, real_total_gib=real_total, vram_cap_gib=hw.vram_cap_gib)
@@ -534,7 +586,7 @@ def plan_serve(
         warn: list[str] | None = None,
         mtp_on: bool = False,
     ) -> ServePlan:
-        eff_w = (info.gpu_weight_gib or 0.0) + (MTP_WEIGHT_GIB if mtp_on else 0.0)
+        eff_w = (per_gpu_w or 0.0) + (MTP_WEIGHT_GIB if mtp_on else 0.0)
         kv = _kv_pool_gib(budget + offload, eff_w, profile)
         chosen = want_tier or pick_tier(kv * GiB, length, rows)
         args = ["--max-model-len", str(length), "--gpu-memory-utilization", f"{util:.2f}", *extra, *lm_only]
@@ -543,7 +595,7 @@ def plan_serve(
         m = dict(measured, kv_pool_gib=round(kv, 3))
         return ServePlan(profile, util, length, chosen, args, offload, list(warn or []), m, mtp_enabled=mtp_on)
 
-    if info.gpu_weight_gib is None:
+    if per_gpu_w is None:
         return _plan("full", target_len, [], warn=[
             f"Unknown weight size for `{model}`: skipping the fit check and letting vLLM profile memory."
         ], mtp_on=bool(mtp))
@@ -551,7 +603,7 @@ def plan_serve(
     ram = hw.ram_avail_gib
     need_ram = info.cpu_weight_gib + RAM_MARGIN_GIB
     if info.cpu_weight_gib > 0 and ram is not None and ram < need_ram:
-        need_vram = info.gpu_weight_gib + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"]
+        need_vram = per_gpu_w + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"]
         raise _refusal(hw, info, need_vram, need_ram,
                        f"host RAM is too small for the {info.cpu_weight_gib:.2f} GiB of CPU-resident weights.", False)
 
@@ -595,18 +647,18 @@ def plan_serve(
         return None
 
     if mtp:
-        sp_mtp = _try_pure_vram(info.gpu_weight_gib + MTP_WEIGHT_GIB, mtp_on=True)
+        sp_mtp = _try_pure_vram(per_gpu_w + MTP_WEIGHT_GIB, mtp_on=True)
         if sp_mtp is not None:
             return sp_mtp
         sp_nomtp = _try_pure_vram(
-            info.gpu_weight_gib,
+            per_gpu_w,
             mtp_on=False,
             extra_warn=["Disabled --mtp on this GPU so main weights + KV cache fit in VRAM (~2.1 GiB saved)."],
         )
         if sp_nomtp is not None:
             return sp_nomtp
     else:
-        sp_pure = _try_pure_vram(info.gpu_weight_gib, mtp_on=False)
+        sp_pure = _try_pure_vram(per_gpu_w, mtp_on=False)
         if sp_pure is not None:
             return sp_pure
 
@@ -616,15 +668,15 @@ def plan_serve(
     if cpu_offload_gib is not None:
         offload = float(cpu_offload_gib)
     else:
-        offload = info.gpu_weight_gib - (hw.gpu_free_gib - 1.5 - kv_min) + 0.5
+        offload = per_gpu_w - (hw.gpu_free_gib - 1.5 - kv_min) + 0.5
         offload = math.ceil(max(0.5, offload) * 2.0) / 2.0
     need_ram_off = info.cpu_weight_gib + offload + OFFLOAD_RAM_MARGIN_GIB
-    need_vram = info.gpu_weight_gib + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"] + kv_min
+    need_vram = per_gpu_w + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"] + kv_min
     if offload_ok:
         if ram is not None and ram < need_ram_off:
             raise _refusal(hw, info, need_vram - offload, need_ram_off,
                            f"CPU offload of {offload:g} GiB needs more host RAM than is available.", False)
-        kv_off = _kv_pool_gib(budget + offload, info.gpu_weight_gib, "offload")
+        kv_off = _kv_pool_gib(budget + offload, per_gpu_w, "offload")
         if _fits(kv_off, row, offload_len):
             length = offload_len if forced_len else min(target_len, max(MIN_AUTO_LEN, _max_fit_len(kv_off, row)))
             off_warns = [

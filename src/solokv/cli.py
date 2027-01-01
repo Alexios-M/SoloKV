@@ -26,6 +26,11 @@ SHORT_ALIASES = {
     "int4": "Qwen4-35B-A3B-SoloKV-INT4",
     "bf16": "Qwen4-35B-A3B-SoloKV-BF16",
     "caches": "Qwen4-35B-A3B-SoloKV-Caches",
+    "gguf": "Qwen4-35B-A3B-SoloKV-GGUF",
+    "flash-next": "Qwen3.8-Flash-Next-SoloKV-FP8",
+    "flash-next-fp8": "Qwen3.8-Flash-Next-SoloKV-FP8",
+    "flash-next-gguf": "Qwen3.8-Flash-Next-SoloKV-GGUF",
+    "flash-next-caches": "Qwen3.8-Flash-Next-SoloKV-Caches",
 }
 WSL_SOLOKV = ".solokv-venv/bin/solokv"  # relative to the WSL home (`wsl --cd ~`)
 WSL_ENV_PASSTHROUGH = (
@@ -193,6 +198,21 @@ def _relocate_root_solokv_files(model_path: str) -> None:
             )
 
 
+def _extract_tp_size(extra: list[str]) -> int:
+    for i, a in enumerate(extra):
+        if a in ("--tensor-parallel-size", "-tp") and i + 1 < len(extra):
+            try:
+                return max(1, int(extra[i + 1]))
+            except ValueError:
+                return 1
+        if a.startswith("--tensor-parallel-size=") or a.startswith("-tp="):
+            try:
+                return max(1, int(a.split("=", 1)[1]))
+            except ValueError:
+                return 1
+    return 1
+
+
 def _cmd_serve(args: argparse.Namespace, extra: list[str]) -> int:
     from .plan import InsufficientMemoryError, discover_local_tier_rows, format_vllm_command, normalize_tier, plan_serve
 
@@ -239,6 +259,7 @@ def _cmd_serve(args: argparse.Namespace, extra: list[str]) -> int:
                 allow_offload=args.offload,
                 cpu_offload_gib=args.cpu_offload_gb,
                 mtp=bool(args.mtp),
+                tp_size=_extract_tp_size(extra),
             )
         except InsufficientMemoryError as exc:
             print(str(exc), file=sys.stderr, flush=True)
@@ -395,7 +416,37 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--corpus-jsonl", default=None)
     f.add_argument("--num-seqs", type=int, default=32)
     f.add_argument("--seq-len", type=int, default=2048)
+
+    g = sub.add_parser("export-gguf", help="Convert solokv_*.safetensors projection files into .gguf sidecars")
+    g.add_argument("src", help="Path to a solokv_*.safetensors file or directory containing tier files")
+    g.add_argument("-o", "--output", default=None, help="Output file or directory (defaults beside src)")
+    g.add_argument("--dtype", default="f16", choices=["f16", "f32"], help="Projection tensor dtype (default: f16)")
+
+    eg = sub.add_parser("embed-gguf", help="Streaming-embed SoloKV projections directly into an official native .gguf model")
+    eg.add_argument("base_gguf", help="Base model .gguf file")
+    eg.add_argument("solokv_tier", help="SoloKV .safetensors or .gguf projection tier file")
+    eg.add_argument("-o", "--output", required=True, help="Output all-in-one .gguf path")
+    eg.add_argument("--dtype", default="f16", choices=["f16", "f32"], help="Projection tensor dtype (default: f16)")
     return parser
+
+
+def _cmd_export_gguf(args: argparse.Namespace) -> int:
+    from .gguf_export import export_caches_to_gguf
+
+    outs = export_caches_to_gguf(args.src, args.output, dtype=args.dtype)
+    for out_p in outs:
+        mb = out_p.stat().st_size / (1024 * 1024)
+        print(f"[SoloKV export-gguf] Wrote {out_p} ({mb:.2f} MB)", flush=True)
+    return 0
+
+
+def _cmd_embed_gguf(args: argparse.Namespace) -> int:
+    from .gguf_export import embed_solokv_into_gguf
+
+    out_p = embed_solokv_into_gguf(args.base_gguf, args.solokv_tier, args.output, dtype=args.dtype)
+    mb = out_p.stat().st_size / (1024 * 1024)
+    print(f"[SoloKV embed-gguf] Wrote {out_p} ({mb:.2f} MB)", flush=True)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -412,6 +463,10 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(_cmd_serve(args, extra))
     if args.cmd == "fit":
         raise SystemExit(_cmd_fit(args))
+    if args.cmd == "export-gguf":
+        raise SystemExit(_cmd_export_gguf(args))
+    if args.cmd == "embed-gguf":
+        raise SystemExit(_cmd_embed_gguf(args))
     parser.print_help()
 
 

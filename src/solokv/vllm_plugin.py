@@ -1186,6 +1186,100 @@ if HAS_TRITON:
             mask=(offs_h[:, None] < H) & md[None, :],
         )
 
+    @triton.jit
+    def _solokv_qsa_pv_curr_gate_kernel(
+        Probs_ptr,        # [N_SUB, H=16, W_STRIDE] work_dt
+        SelTok_ptr,       # [N_SUB, W_STRIDE] int32
+        Vcur_ptr,         # [N, G=2, HD=256] work_dt
+        AoHist_ptr,       # [N_SUB, H=16, HD=256] work_dt
+        Gate_ptr,         # [N, H=16, HD=256] work_dt
+        TokToReq_ptr,     # [N] int32
+        QueryStart_ptr,   # [num_reqs + 1] int32
+        LogPos_ptr,       # [N] int64 / int32
+        Output_ptr,       # [N, H=16, HD=256] work_dt
+        row_offset,
+        num_tokens,
+        num_reqs,
+        stride_pn, stride_ph,
+        stride_st_n,
+        stride_vc_n, stride_vc_g,
+        stride_ahn, stride_ahh,
+        stride_gn, stride_gh,
+        stride_on, stride_oh,
+        BLOCK_TOPK: tl.constexpr,
+        COMPRESS_RATIO: tl.constexpr,
+        H: tl.constexpr,
+        G: tl.constexpr,
+        N_REP: tl.constexpr,
+        HD: tl.constexpr,
+        USE_BF16: tl.constexpr = True,
+        BLOCK_N: tl.constexpr = 64,
+    ):
+        work_dt: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        local_row = tl.program_id(0).to(tl.int64)
+        row = local_row + row_offset
+        pid_hd = tl.program_id(1)  # 0 or 1 (128 channels each of HD=256)
+        d0 = pid_hd * 128
+        offs128 = d0 + tl.arange(0, 128).to(tl.int64)
+        md = offs128 < HD
+        offs_h = tl.arange(0, 16).to(tl.int64)
+
+        req = tl.load(TokToReq_ptr + row).to(tl.int32)
+        valid_req = (req >= 0) & (req < num_reqs)
+        safe_req = tl.minimum(tl.maximum(req, 0), tl.maximum(num_reqs - 1, 0)).to(tl.int64)
+        pos = tl.load(LogPos_ptr + row).to(tl.int32)
+        valid_count = tl.where(valid_req, _qsa_sel_count_inline(pos, BLOCK_TOPK, COMPRESS_RATIO), 0)
+
+        q_base = tl.load(QueryStart_ptr).to(tl.int32)
+        q_start = tl.load(QueryStart_ptr + safe_req).to(tl.int32) - q_base
+        row_in_req = row.to(tl.int32) - q_start
+        req_past_len = pos - row_in_req
+
+        acc = tl.zeros((16, 128), dtype=tl.float32)
+
+        n_tiles = tl.cdiv(valid_count, BLOCK_N)
+        offs_n = tl.arange(0, BLOCK_N)
+        for tile in range(0, n_tiles):
+            cols = tile * BLOCK_N + offs_n
+            sel_tok = tl.load(SelTok_ptr + local_row * stride_st_n + cols, mask=cols < valid_count, other=-1)
+            is_curr = (cols < valid_count) & (sel_tok >= req_past_len) & (sel_tok <= pos)
+            if tl.max(is_curr.to(tl.int32), axis=0) > 0:
+                b_idx = q_start + (sel_tok - req_past_len)
+                valid_b = is_curr & (b_idx >= 0) & (b_idx < num_tokens)
+                safe_b = tl.where(valid_b, b_idx, 0).to(tl.int64)
+                p = tl.load(
+                    Probs_ptr + local_row * stride_pn + offs_h[:, None] * stride_ph + cols[None, :],
+                    mask=(offs_h[:, None] < H) & valid_b[None, :],
+                    other=0.0,
+                ).to(work_dt)
+                for g in tl.static_range(G):
+                    v_blk = tl.load(
+                        Vcur_ptr + safe_b[:, None] * stride_vc_n + g * stride_vc_g + offs128[None, :],
+                        mask=valid_b[:, None] & md[None, :],
+                        other=0.0,
+                    ).to(work_dt)
+                    g_mask = (offs_h >= g * N_REP) & (offs_h < (g + 1) * N_REP)
+                    p_g = tl.where(g_mask[:, None], p, 0.0).to(work_dt)
+                    acc += tl.dot(p_g, v_blk)
+
+        m_out = (offs_h[:, None] < H) & md[None, :]
+        ao_h = tl.load(
+            AoHist_ptr + local_row * stride_ahn + offs_h[:, None] * stride_ahh + offs128[None, :],
+            mask=m_out,
+            other=0.0,
+        ).to(tl.float32)
+        gate = tl.load(
+            Gate_ptr + row * stride_gn + offs_h[:, None] * stride_gh + offs128[None, :],
+            mask=m_out,
+            other=0.0,
+        ).to(tl.float32)
+        out_f32 = (acc + ao_h) * tl.sigmoid(gate)
+        tl.store(
+            Output_ptr + row * stride_on + offs_h[:, None] * stride_oh + offs128[None, :],
+            out_f32.to(work_dt),
+            mask=m_out,
+        )
+
 
 # ==============================================================================
 # 2. Shared Runtime State & Persistent Static Workspace (CUDA-Graph Safe)
@@ -1226,6 +1320,7 @@ class SoloKVvLLMRuntime:
         self.native_fp8 = (cc >= (8, 9)) and (os.environ.get("SOLOKV_FORCE_SW_FP8", "0") != "1")
         self.dt = torch.bfloat16 if self.use_bf16 else torch.float16
         self.dual_path_prefill = os.environ.get("SOLOKV_DISABLE_DUAL_PATH", "0") != "1"
+        self.fast_decode = os.environ.get("SOLOKV_FAST_DECODE", "1") != "0"
         self._step_plan: dict[str, Any] | None = None
 
         L = codec.L_fa
@@ -1367,7 +1462,7 @@ def download_hub_solokv_file(repo_id: str, tier: str = "fp8") -> Path | None:
     fname = f"solokv_{tier.lower()}.safetensors"
     candidates = [fname, f"solokv_caches/{fname}"]
     prefer_ms = (org.lower() == "myagentgpt") or (os.environ.get("SOLOKV_HUB", "").lower() == "modelscope")
-    is_official_solokv_pack = name.lower().startswith("qwen4-35b-a3b-solokv-")
+    is_official_solokv_pack = ("-solokv-" in name.lower()) and (org.lower() in ("solokv", "myagentgpt"))
     ms_rid = f"MyagentGPT/{name}" if (is_official_solokv_pack and org.lower() == "solokv") else rid
     hf_rid = f"solokv/{name}" if (is_official_solokv_pack and org.lower() == "myagentgpt") else rid
 
@@ -2379,37 +2474,69 @@ def _install_vllm_patches() -> bool:
                     .permute(1, 0, 2, 3)
                     .reshape(n_sub, H, hd)
                 )
-                ao_hist_chunks.append(ao_h_sub)
+                if rt.fast_decode and output.dtype == rt.dt:
+                    ao_h_c = ao_h_sub.contiguous()
+                    _solokv_qsa_pv_curr_gate_kernel[(n_sub, 2)](
+                        probs,
+                        seltok,
+                        v_raw[:num_tokens],
+                        ao_h_c,
+                        gate_3d,
+                        indexer_metadata.token_to_req,
+                        indexer_metadata.query_start_loc,
+                        indexer_metadata.logical_positions,
+                        output,
+                        r0,
+                        num_tokens,
+                        num_reqs,
+                        probs.stride(0), probs.stride(1),
+                        seltok.stride(0),
+                        v_raw.stride(0), v_raw.stride(1),
+                        ao_h_c.stride(0), ao_h_c.stride(1),
+                        gate_3d.stride(0), gate_3d.stride(1),
+                        output.stride(0), output.stride(1),
+                        BLOCK_TOPK=self.indexer.block_topk,
+                        COMPRESS_RATIO=self.indexer.compress_ratio,
+                        H=H,
+                        G=G,
+                        N_REP=n_rep,
+                        HD=hd,
+                        USE_BF16=rt.use_bf16,
+                        BLOCK_N=64,
+                        num_warps=4,
+                    )
+                else:
+                    ao_hist_chunks.append(ao_h_sub)
+                    _solokv_qsa_pv_curr_kernel[(n_sub, 2)](
+                        probs,
+                        seltok,
+                        v_raw[:num_tokens],
+                        indexer_metadata.token_to_req,
+                        indexer_metadata.query_start_loc,
+                        indexer_metadata.logical_positions,
+                        ao_c,
+                        r0,
+                        num_tokens,
+                        num_reqs,
+                        probs.stride(0), probs.stride(1),
+                        seltok.stride(0),
+                        v_raw.stride(0), v_raw.stride(1),
+                        ao_c.stride(0), ao_c.stride(1),
+                        BLOCK_TOPK=self.indexer.block_topk,
+                        COMPRESS_RATIO=self.indexer.compress_ratio,
+                        H=H,
+                        G=G,
+                        N_REP=n_rep,
+                        HD=hd,
+                        USE_BF16=rt.use_bf16,
+                        BLOCK_N=64,
+                        num_warps=4,
+                    )
 
-                _solokv_qsa_pv_curr_kernel[(n_sub, 2)](
-                    probs,
-                    seltok,
-                    v_raw[:num_tokens],
-                    indexer_metadata.token_to_req,
-                    indexer_metadata.query_start_loc,
-                    indexer_metadata.logical_positions,
-                    ao_c,
-                    r0,
-                    num_tokens,
-                    num_reqs,
-                    probs.stride(0), probs.stride(1),
-                    seltok.stride(0),
-                    v_raw.stride(0), v_raw.stride(1),
-                    ao_c.stride(0), ao_c.stride(1),
-                    BLOCK_TOPK=self.indexer.block_topk,
-                    COMPRESS_RATIO=self.indexer.compress_ratio,
-                    H=H,
-                    G=G,
-                    N_REP=n_rep,
-                    HD=hd,
-                    USE_BF16=rt.use_bf16,
-                    BLOCK_N=64,
-                    num_warps=4,
-                )
-
-            ao_hist = ao_hist_chunks[0] if len(ao_hist_chunks) == 1 else torch.cat(ao_hist_chunks, dim=0)
-            ao_total = (ao_hist + ao_c[row_start:row_end]).float() * torch.sigmoid(gate_3d[row_start:row_end].float())
-            output[row_start:row_end].copy_(ao_total.to(output.dtype))
+            if ao_hist_chunks:
+                ao_hist = ao_hist_chunks[0] if len(ao_hist_chunks) == 1 else torch.cat(ao_hist_chunks, dim=0)
+                ao_total = (ao_hist + ao_c[row_start:row_end]).float() * torch.sigmoid(gate_3d[row_start:row_end].float())
+                output[row_start:row_end].copy_(ao_total.to(output.dtype))
 
         # 3 & 4. Dual-Path Dispatch:
         #   - Prefill (`max_query_len >= 32`): Fused Online-Softmax Flash-QSA in native `HD=256` space
@@ -2426,17 +2553,22 @@ def _install_vllm_patches() -> bool:
         if is_prefill_cand:
             if pos_idx == 0 or rt._step_plan is None:
                 actual_reqs = min(num_reqs, max(0, int(indexer_metadata.query_start_loc.shape[0]) - 1))
-                qsl_cpu = indexer_metadata.query_start_loc[: actual_reqs + 1].cpu().tolist()
-                q_base0 = int(qsl_cpu[0]) if qsl_cpu else 0
-                starts = [max(0, min(num_tokens, int(x) - q_base0)) for x in qsl_cpu[:-1]]
-                ends = [max(0, min(num_tokens, int(x) - q_base0)) for x in qsl_cpu[1:]]
-                if actual_reqs > 0:
-                    valid_starts = [min(s, max(num_tokens - 1, 0)) for s in starts]
-                    start_idx_gpu = torch.tensor(valid_starts, dtype=torch.long, device=output.device)
-                    fp_cpu = indexer_metadata.logical_positions.index_select(0, start_idx_gpu).cpu().tolist()
-                    past_lens = [int(fp_cpu[i]) if ends[i] > starts[i] else 0 for i in range(actual_reqs)]
+                if actual_reqs == 1:
+                    starts = [0]
+                    ends = [num_tokens]
+                    past_lens = [int(indexer_metadata.logical_positions[0].item())] if num_tokens > 0 else [0]
                 else:
-                    past_lens = []
+                    qsl_cpu = indexer_metadata.query_start_loc[: actual_reqs + 1].cpu().tolist()
+                    q_base0 = int(qsl_cpu[0]) if qsl_cpu else 0
+                    starts = [max(0, min(num_tokens, int(x) - q_base0)) for x in qsl_cpu[:-1]]
+                    ends = [max(0, min(num_tokens, int(x) - q_base0)) for x in qsl_cpu[1:]]
+                    if actual_reqs > 0:
+                        valid_starts = [min(s, max(num_tokens - 1, 0)) for s in starts]
+                        start_idx_gpu = torch.tensor(valid_starts, dtype=torch.long, device=output.device)
+                        fp_cpu = indexer_metadata.logical_positions.index_select(0, start_idx_gpu).cpu().tolist()
+                        past_lens = [int(fp_cpu[i]) if ends[i] > starts[i] else 0 for i in range(actual_reqs)]
+                    else:
+                        past_lens = []
                 rt._step_plan = {
                     "n_reqs": actual_reqs,
                     "starts": starts,

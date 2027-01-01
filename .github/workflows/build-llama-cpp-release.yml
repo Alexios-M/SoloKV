@@ -1,0 +1,167 @@
+name: Build Prebuilt SoloKV llama.cpp CUDA Binaries
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_CPP_COMMIT: "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
+
+jobs:
+  build-linux-cuda:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
+    steps:
+      - name: Install build tools & git
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git build-essential cmake ninja-build libssl-dev ca-certificates
+
+      - name: Checkout SoloKV
+        uses: actions/checkout@v4
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Checkout pinned llama.cpp and apply SoloKV patch
+        shell: bash
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama-src
+          cd llama-src
+          git checkout "${LLAMA_CPP_COMMIT}"
+          git apply "${GITHUB_WORKSPACE}/integrations/llama.cpp/solokv-llama-cpp.patch"
+
+      - name: Build llama-server, llama-cli, llama-perplexity (CUDA 12.8)
+        shell: bash
+        run: |
+          cmake -S llama-src -B llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_NCCL=OFF \
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;120" \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build llama-build --target llama-server llama-cli llama-perplexity -j "$(nproc)"
+
+      - name: Package Linux CUDA archive
+        shell: bash
+        run: |
+          mkdir -p dist/solokv-llama-cpp-linux-x64-cuda12
+          cp llama-build/bin/llama-server llama-build/bin/llama-cli llama-build/bin/llama-perplexity dist/solokv-llama-cpp-linux-x64-cuda12/
+          cp -a llama-build/bin/lib*.so* dist/solokv-llama-cpp-linux-x64-cuda12/ 2>/dev/null || true
+          cp integrations/llama.cpp/README.md LICENSE NOTICE dist/solokv-llama-cpp-linux-x64-cuda12/
+          tar -C dist -czf solokv-llama-cpp-linux-x64-cuda12.tar.gz solokv-llama-cpp-linux-x64-cuda12
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solokv-llama-cpp-linux-x64-cuda12
+          path: solokv-llama-cpp-linux-x64-cuda12.tar.gz
+
+  build-windows-cuda:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout SoloKV
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 12.4 Toolkit (NVIDIA Official Redist) & Ninja
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-Null
+          choco install unzip ninja -y
+          $pkgs = @(
+            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.4.131-archive.zip",
+            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip",
+            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip",
+            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.4.127-archive.zip",
+            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.4.127-archive.zip",
+            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.4.127-archive.zip",
+            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.4.127-archive.zip",
+            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.4.127-archive.zip"
+          )
+          foreach ($p in $pkgs) {
+            curl.exe -sSLO "https://developer.download.nvidia.com/compute/cuda/redist/$p"
+          }
+          unzip -q '*.zip' -d "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
+          Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\*-archive" -Directory | ForEach-Object {
+            xcopy "$($_.FullName)\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" /E /I /H /Y | Out-Null
+          }
+          "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V12_4=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Checkout pinned llama.cpp and apply SoloKV patch
+        shell: pwsh
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama-src
+          Set-Location llama-src
+          git checkout $env:LLAMA_CPP_COMMIT
+          git apply "$env:GITHUB_WORKSPACE/integrations/llama.cpp/solokv-llama-cpp.patch"
+
+      - name: Build llama-server, llama-cli, llama-perplexity (Windows CUDA 12.4)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S llama-src -B llama-build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CUDA=ON ^
+            -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89" ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build llama-build --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-perplexity
+
+      - name: Package Windows CUDA archive (with bundled CUDA Runtime DLLs)
+        shell: pwsh
+        run: |
+          $pkg = "dist/solokv-llama-cpp-windows-x64-cuda12"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item llama-build/bin/Release/llama-server.exe $pkg/
+          Copy-Item llama-build/bin/Release/llama-cli.exe $pkg/
+          Copy-Item llama-build/bin/Release/llama-perplexity.exe $pkg/
+          Copy-Item llama-build/bin/Release/*.dll $pkg/ -ErrorAction SilentlyContinue
+          foreach ($dir in @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\bin\x64", "$env:CUDA_PATH\lib")) {
+            if (Test-Path $dir) {
+              Copy-Item "$dir\cudart64_*.dll", "$dir\cublas64_*.dll", "$dir\cublasLt64_*.dll" $pkg/ -ErrorAction SilentlyContinue
+            }
+          }
+          Copy-Item integrations/llama.cpp/README.md, LICENSE, NOTICE $pkg/
+          Compress-Archive -Path $pkg -DestinationPath solokv-llama-cpp-windows-x64-cuda12.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solokv-llama-cpp-windows-x64-cuda12
+          path: solokv-llama-cpp-windows-x64-cuda12.zip
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-cuda, build-windows-cuda]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Attach prebuilt archives to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/solokv-llama-cpp-linux-x64-cuda12.tar.gz
+            release-assets/solokv-llama-cpp-windows-x64-cuda12.zip

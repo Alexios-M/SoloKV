@@ -11,7 +11,7 @@
   <a href="#overview">Overview</a> ·
   <a href="#news">News</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#flagship-release--qwen4-35b-a3b">Qwen4-35B-A3B</a> ·
+  <a href="#official-model-releases">Models</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#community-ecosystem--hardware-reports">Ecosystem</a> ·
   <a href="#supported-architectures--contributing">Architectures</a> ·
@@ -55,6 +55,7 @@ SoloKV provides a modular cross-architecture library and serving runtime:
 
 ## News
 
+- **[2027-01] SoloKV v0.3 · `Qwen3.8-Flash-Next` (125B-A5B) & Native `llama.cpp / GGUF` Support**: Added native `ggml` / `llama.cpp` single-slot KV integration ([`integrations/llama.cpp/`](integrations/llama.cpp/README.md)), `solokv export-gguf` / `solokv embed-gguf` CLI tools, and calibrated four-tier `Qwen3.8-Flash-Next` (`125B-A5B`, 12 full-attention layers merged into 1 shared slot: `100%` 8K–256K NIAH, `93.3%` GSM8K, `96.9%` HumanEval, `256K` attention KV compressed from `6,168 MiB` to `313.2 MiB`). On `Qwen4-35B-A3B` embedded GGUF, full `256K` context runs inside **`7.63 GiB` (`< 8 GB`) GPU VRAM** with `-ncmoe 40`.
 - **[2026-12] Flagship Native Release · Qwen4-35B-A3B**: Released standalone shared-KV weights alongside Official SoloKV Native Models for vLLM 0.36+ Dual-Path and MTP serving. Shrinks 1M-token KV cache from 20.00 GB down to **1.15 GB (20×) and 0.56 GB (40×)** across RTX 30 / 40 / 50, A100, L4, H100, and Blackwell GPUs, unlocking 256K+ context on a single 24 GB GPU and 16 × 256K concurrent streams on 32 GB.
 - **[2026-12] Paper & General Library · DELOS & SoloKV v0.2**: Released the DELOS preprint alongside the general `solokv fit` frozen-backbone extraction pipeline and zero-config `vllm.general_plugins` runtime.
 
@@ -109,7 +110,7 @@ solokv serve Mohammed-nabulsi/Qwen4-35B-A3B-AWQ-W4A16 --caches solokv/Qwen4-35B-
 # Tip: override tiers via --tier fp8 | int4 | extreme | bf16, or pass --dry-run to inspect the memory plan
 ```
 
-- **Checkpoint Compatibility & Windows WSL2 RAM**: Works directly on Hugging Face / vLLM `.safetensors` checkpoints (`BF16`, `FP8`, `INT8`, `AWQ`, `GPTQ`, `compressed-tensors`). `GGUF` (`llama.cpp` / `Ollama`) and `bitsandbytes` NF4 are not directly served by vLLM's Qwen4 MoE backend (community `llama.cpp` / `SGLang` PRs welcome). For heavily fine-tuned derivatives whose attention weights drifted, regenerate matched projections in ~1–2 min closed-form (~2–5 min with `--calibrate`) via `solokv fit --calibrate`. On Windows WSL2, raise the default 50% RAM cap in `%UserProfile%\.wslconfig` (`[wsl2]` → `memory=48GB`, then `wsl --shutdown`) before running `Qwen4-35B-A3B`, especially with `--offload`.
+- **Checkpoint Compatibility & Native `llama.cpp / GGUF`**: `solokv serve` works directly on Hugging Face / vLLM `.safetensors` checkpoints (`BF16`, `FP8`, `INT8`, `AWQ`, `GPTQ`, `compressed-tensors`) with automatic VRAM + system-RAM hybrid offload (`--offload`). For **`GGUF` / `llama.cpp`** (including Windows native CUDA and `< 8 GB` GPU + RAM hybrid offload), use [`integrations/llama.cpp/`](integrations/llama.cpp/README.md) with either zero-flag embedded `.gguf` checkpoints or `--solokv-caches solokv_int4.gguf` sidecars (`solokv export-gguf` / `solokv embed-gguf`). For heavily fine-tuned derivatives whose attention weights drifted, regenerate matched projections in ~1–2 min closed-form (~2–5 min with `--calibrate`) via `solokv fit --calibrate`. On Windows WSL2, raise the default 50% RAM cap in `%UserProfile%\.wslconfig` (`[wsl2]` → `memory=48GB`, then `wsl --shutdown`) before running `Qwen4-35B-A3B`, especially with `--offload`.
 - **Automatic Prefix Caching**: Enabled by default across all tiers with native-equivalent hit rates, reaching 99.3% revisit hit rate across 8 × 48K concurrent coding sessions on a single 32 GB GPU and cutting response latency from 5.62 s to 0.22 s.
 - **Native `--mtp` Guidance**: Accelerates interactive 1–8 stream chat and coding-agent decode by 40%–85% on 32 GB+ GPUs (+~2.1 GiB draft-layer VRAM; `solokv serve` automatically disables `--mtp` on tight 24 GB or PCIe `--offload` setups to prevent OOM).
 
@@ -132,19 +133,23 @@ The server exposes a standard OpenAI-compatible API at `http://127.0.0.1:8000/v1
 
 ---
 
-## Flagship Release · Qwen4-35B-A3B
+## Official Model Releases
 
-On Qwen4-35B-A3B, SoloKV merges all 10 attention KV caches into one shared KV cache. Both standalone `SoloKV-Caches` weights and Official SoloKV Native Models are hosted on Hugging Face and ModelScope.
+SoloKV merges all 10 full-attention KV caches on `Qwen4-35B-A3B` and all 12 full-attention KV caches on `Qwen3.8-Flash-Next` (`125B-A5B`) into a single shared KV cache. Both standalone `SoloKV-Caches` weights and Official SoloKV Native Models are hosted on Hugging Face and ModelScope.
 
 | Repository | Base Weights | Size | Recommended Setup | Default Tier | Links |
 | :--- | :--- | :---: | :--- | :---: | :---: |
-| **`Qwen4-35B-A3B-SoloKV-Caches`** | Any same-lineage Qwen4-35B-A3B | 226 MB (~65 MB/tier) | Zero-redownload load onto local BF16, FP8, INT8, 4-bit, or FP8-KV weights | 10× / 20× | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) |
+| **`Qwen4-35B-A3B-SoloKV-Caches`** | Any same-lineage Qwen4-35B-A3B | ~65 MB/tier (.safetensors + .gguf) | Zero-redownload mount onto local BF16, FP8, INT8, 4-bit, FP8-KV, or GGUF weights | 10× / 20× | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) |
 | **`Qwen4-35B-A3B-SoloKV-INT4`** | Qwen4-35B-A3B 4-bit AWQ | 35.3 GiB | 24–32 GB single consumer GPU (or 12–16 GB GPU + >=48 GB RAM offload) | 20× INT4 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) |
 | **`Qwen4-35B-A3B-SoloKV-FP8`** | `Qwen/Qwen4-35B-A3B-FP8` | 56.3 GiB | 36–48 GB+ with host-RAM PLE, or 80 GB+ full VRAM | 10× FP8 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-FP8) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8) |
 | **`Qwen4-35B-A3B-SoloKV-BF16`** | `Qwen/Qwen4-35B-A3B` | 106.1 GiB | 80 GB+ workstation or server GPU | 10× FP8 | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-BF16) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-BF16) |
+| **`Qwen4-35B-A3B-SoloKV-GGUF`** | `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` | 32.8 GiB | `llama.cpp` CUDA · runs `256K` inside **`< 8 GB` GPU VRAM** (`-ncmoe 40`) or 24 GB+ GPU | 20× INT4 (embedded) | [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-GGUF) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-GGUF) |
+| **`Qwen3.8-Flash-Next-SoloKV-Caches`** | Any same-lineage `Qwen3.8-Flash-Next` (125B-A5B) | ~81 MB/tier (.safetensors + .gguf) | Zero-redownload mount onto local FP8 / BF16 / GGUF (12 layers -> 1 shared slot) | 12× / 24× | [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-Caches) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-Caches) |
+| **`Qwen3.8-Flash-Next-SoloKV-GGUF`** | `unsloth/Qwen3.8-Flash-Next-GGUF` `UD-IQ4_XS` | 87.3 GiB | `llama.cpp` CUDA · `256K` KV `6,168 MiB → 313.2 MiB` (`19.7×`), zero extra flags | 24× INT4 (embedded) | [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-GGUF) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-GGUF) |
+| **`Qwen3.8-Flash-Next-SoloKV-FP8`** | `Qwen/Qwen3.8-Flash-Next-FP8` | 172.8 GiB | `vLLM 0.36+` · High-VRAM with host-RAM PLE, or GPU + system RAM hybrid offload (`--offload`) | 12× FP8 | [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-FP8) · [MS](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-FP8) |
 
 - **In-Place Shared-KV Weights (`SoloKV-Caches`)**: Checkpoints quantized from the same pretrained base share the attention activation subspace. SoloKV intercepts pre-cache attention activations right after `qkv_proj` and replaces per-layer KV storage directly, working out of the box on existing local BF16, FP8, INT8, AWQ / GPTQ 4-bit, and pre-quantized FP8-KV checkpoints without modifying files on disk.
-- **Official SoloKV Native Models (`SoloKV-INT4`, `FP8`, `BF16`)**: Recommended for fresh downloads — ready-to-run models with built-in four-tier `solokv_caches/` tuned directly on the corresponding base weights for out-of-the-box accuracy and throughput.
+- **Official SoloKV Native Models (`SoloKV-INT4`, `FP8`, `BF16`, `GGUF`)**: Recommended for fresh downloads — ready-to-run models with built-in shared-KV projections tuned directly on the corresponding base weights for out-of-the-box accuracy and throughput (upstream model notices in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
 
 ---
 
@@ -198,7 +203,8 @@ Nominal 5×, 10×, 20×, and 40× tiers correspond to 16-bit, 8-bit, 4-bit, and 
 SoloKV separates portable `.safetensors` shared-KV subspace weights from engine-specific attention kernels, allowing third-party C++/CUDA runtimes to mount the same calibrated projections alongside official backends:
 
 ### Official Runtimes
-- **vLLM 0.36+ (`vllm.general_plugins`)**: Zero-patch paged dual-path prefill, matrix-absorbed decode, automatic prefix caching, and native MTP (`RTX 30 / 40 / 50`, `A100`, `L4`, `H100`, Blackwell).
+- **vLLM 0.36+ (`vllm.general_plugins`)**: Zero-patch paged dual-path prefill, matrix-absorbed decode, automatic prefix caching, hybrid VRAM/RAM offload planning, and native MTP (`RTX 30 / 40 / 50`, `A100`, `L4`, `H100`, Blackwell).
+- **`llama.cpp` / GGUF ([`integrations/llama.cpp/`](integrations/llama.cpp/README.md))**: Native C++/CUDA single-slot KV caching supporting zero-flag embedded `.gguf` checkpoints, `--solokv-caches` sidecars (`solokv export-gguf` / `solokv embed-gguf`), `< 8 GB` GPU + RAM hybrid `-ncmoe` offload at `256K`, and `SOLOKV_DISABLE=1` baseline toggle.
 - **PyTorch & Triton (`SoloKVEngine` / `solokv fit`)**: Reference cross-layer shared-KV runtime and offline subspace extraction / calibration pipeline.
 
 ### Community Engine Ports & Hardware Benchmarks
@@ -218,12 +224,12 @@ Single-slot cross-layer shared KV caching is naturally suited to modern hybrid a
 
 | Architecture Family | Representative Models | Offline Extraction (`solokv fit`) | Inference Runtime |
 | :--- | :--- | :---: | :---: |
-| **Hybrid Interleaved · Flagship** | Qwen4-35B-A3B | Official calibrated weights released | vLLM 0.36+ Paged Dual-Path + MTP |
+| **Hybrid Interleaved · Official Releases** | Qwen4-35B-A3B, Qwen3.8-Flash-Next (125B-A5B) | Official calibrated weights released | vLLM 0.36+ Paged Dual-Path + MTP · Native `llama.cpp / GGUF` |
 | **Hybrid Linear & GQA Attention** | Qwen4 series, Qwen3-Next, Kimi Linear, MiniMax, Nemotron-H, Jamba | Supported (`--calibrate`) | PyTorch / Triton `SoloKVEngine` · vLLM PRs welcome |
 | **Sparse & Latent Hybrid Attention** | GLM-5 series, DeepSeek series | Open for latent-adapter PRs | Community runtime PRs welcome |
 | **Standard Full-Attention** | Llama, Mistral, Gemma, Qwen3 dense | Supported (multi-slot extensible) | PyTorch / Triton `SoloKVEngine` |
 
-Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and paged or tensor-parallel runtime integrations across vLLM, SGLang, and llama.cpp. More Official SoloKV Native Models are in active preparation.
+Pull requests and Issues are welcome for new calibrated `.safetensors` model adaptations, latent and grouped multi-slot extensions, and runtime integrations across vLLM, SGLang, llama.cpp, Strata, and MLX. For developers and AI coding agents (Claude Code, Cursor, Codex), the universal cross-model / cross-engine porting specification and golden reference verifier are provided in [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md), [`AGENTS.md`](AGENTS.md), and [`scripts/verify_reference.py`](scripts/verify_reference.py). More Official SoloKV Native Models are in active preparation.
 
 For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com). If you would like to support ongoing multi-architecture calibration and open-source compute costs, you can also sponsor the project on [Afdian (爱发电)](https://ifdian.net/a/1024M).
 

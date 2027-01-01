@@ -1,0 +1,1136 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 29fabd1..43f4aaa 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2574,6 +2574,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_type_v = kv_cache_type_from_str(value);
+         }
+     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
++    add_opt(common_arg(
++        {"--solokv-caches"}, "PATH",
++        "path to a SoloKV/DELOS .gguf cross-layer shared KV projection sidecar",
++        [](common_params &, const std::string & value) {
++#ifdef _WIN32
++            _putenv_s("SOLOKV_CACHES", value.c_str());
++#else
++            setenv("SOLOKV_CACHES", value.c_str(), 1);
++#endif
++        }
++    ).set_env("SOLOKV_CACHES"));
+     add_opt(common_arg(
+         {"--act-type"}, "TYPE",
+         string_format(
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 1638cd8..785e783 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -41,6 +41,7 @@ set(LLAMA_CORE_SOURCES
+     llama-sampler.cpp
+     llama-vocab.cpp
+     llama-vocab-regex.cpp
++    solokv-delos.cpp
+     unicode-data.cpp
+     unicode.cpp
+ )
+diff --git a/src/llama-hparams.cpp b/src/llama-hparams.cpp
+index e433748..3b452c8 100644
+--- a/src/llama-hparams.cpp
++++ b/src/llama-hparams.cpp
+@@ -142,6 +142,9 @@ uint32_t llama_hparams::n_embd_nextn() const {
+ }
+ 
+ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
++    if (solokv_il >= 0 && (int32_t) il == solokv_il) {
++        return solokv_k_dim;
++    }
+     if (il < n_layer_all) {
+         return is_swa(il) ? n_embd_head_k_swa : n_embd_head_k_full;
+     }
+@@ -150,6 +153,9 @@ uint32_t llama_hparams::n_embd_head_k(uint32_t il) const {
+ }
+ 
+ uint32_t llama_hparams::n_embd_head_v(uint32_t il) const {
++    if (solokv_il >= 0 && (int32_t) il == solokv_il) {
++        return solokv_v_dim;
++    }
+     if (il < n_layer_all) {
+         return is_swa(il) ? n_embd_head_v_swa : n_embd_head_v_full;
+     }
+diff --git a/src/llama-hparams.h b/src/llama-hparams.h
+index fcaef3f..09bd270 100644
+--- a/src/llama-hparams.h
++++ b/src/llama-hparams.h
+@@ -209,6 +209,11 @@ struct llama_hparams {
+     // for hybrid state space models
+     std::array<uint32_t, LLAMA_MAX_LAYERS> is_recr_impl;
+ 
++    // SoloKV single-slot KV dimension override (used only in mem_attn's private hparams copy)
++    int32_t  solokv_il    = -1;
++    uint32_t solokv_k_dim = 0;
++    uint32_t solokv_v_dim = 0;
++
+     // for State Space Models
+     uint32_t ssm_d_conv  = 0;
+     uint32_t ssm_d_inner = 0;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index faa80fd..580da9a 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1436,6 +1436,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+     return layers[ikv].k;
+ }
+ 
++ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
++    const int32_t ikv = map_layer_ids.at(il);
++
++    return layers[ikv].v;
++}
++
+ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+ 
+@@ -1813,6 +1819,80 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
+     }
+ }
+ 
++bool llama_kv_cache::set_input_solokv(
++        ggml_tensor * cell_pos,
++        ggml_tensor * cur_tok_of_cell,
++        ggml_tensor * is_cur_cell,
++        const llama_ubatch * ubatch,
++        const slot_info & sinfo,
++        uint32_t n_kv) const {
++    GGML_ASSERT(ggml_backend_buffer_is_host(cell_pos->buffer));
++    GGML_ASSERT(ggml_backend_buffer_is_host(cur_tok_of_cell->buffer));
++    GGML_ASSERT(ggml_backend_buffer_is_host(is_cur_cell->buffer));
++
++    const uint32_t n_tokens = ubatch->n_tokens;
++    const uint32_t s0       = sinfo.s0;
++    const uint32_t ns       = sinfo.s1 - sinfo.s0 + 1;
++    const uint32_t kv_size  = get_size();
++    const uint32_t n_total  = (ns > 1) ? (kv_size * ns) : n_kv;
++
++    int32_t * pos_data = (int32_t *) cell_pos->data;
++    int32_t * tok_data = (int32_t *) cur_tok_of_cell->data;
++    float   * cur_data = (float   *) is_cur_cell->data;
++
++    for (uint32_t i = 0; i < n_total; ++i) {
++        tok_data[i] = (int32_t) n_tokens; // sentinel zero row
++        cur_data[i] = 0.0f;
++    }
++    for (uint32_t k = 0; k < 4; ++k) {
++        for (uint32_t i = 0; i < n_total; ++i) {
++            pos_data[k * n_total + i] = 0;
++        }
++    }
++
++    for (uint32_t s = 0; s < ns; ++s) {
++        const auto & cells = v_cells[s0 + s];
++        const uint32_t lim = (ns > 1) ? kv_size : std::min<uint32_t>(n_kv, cells.size());
++        const uint32_t base = (ns > 1) ? (s * kv_size) : 0;
++        for (uint32_t c = 0; c < lim; ++c) {
++            if (!cells.is_empty(c)) {
++                const int32_t p = (int32_t) cells.pos_get(c);
++                const uint32_t idx = base + c;
++                pos_data[0 * n_total + idx] = p;
++                pos_data[1 * n_total + idx] = p;
++                pos_data[2 * n_total + idx] = p;
++                pos_data[3 * n_total + idx] = p;
++            }
++        }
++    }
++
++    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
++        const uint32_t strm = sinfo.strm[s];
++        const uint32_t base = (ns > 1) ? ((strm - s0) * kv_size) : 0;
++        for (uint32_t i = 0; i < sinfo.size(); ++i) {
++            const uint32_t idx = base + sinfo.idxs[s][i];
++            if (idx < n_total) {
++                tok_data[idx] = (int32_t) (s * sinfo.size() + i);
++                cur_data[idx] = 1.0f;
++            }
++        }
++    }
++
++    bool has_hist = false;
++    for (uint32_t s = 0; s < ns && !has_hist; ++s) {
++        const auto & cells = v_cells[s0 + s];
++        const uint32_t lim = (ns > 1) ? kv_size : std::min<uint32_t>(n_kv, cells.size());
++        const uint32_t base = (ns > 1) ? (s * kv_size) : 0;
++        for (uint32_t c = 0; c < lim; ++c) {
++            if (!cells.is_empty(c) && cur_data[base + c] < 0.5f) {
++                has_hist = true;
++                break;
++            }
++        }
++    }
++    return has_hist;
++}
++
+ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
+     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+ 
+@@ -3438,3 +3518,19 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     kv->get_prev_tokens(ubatch, n, res);
+ }
++
++ggml_tensor * llama_kv_cache_context::get_k_storage(int32_t il) const {
++    return kv->get_k_storage(il);
++}
++
++ggml_tensor * llama_kv_cache_context::get_v_storage(int32_t il) const {
++    return kv->get_v_storage(il);
++}
++
++bool llama_kv_cache_context::set_input_solokv(
++        ggml_tensor * cell_pos,
++        ggml_tensor * cur_tok_of_cell,
++        ggml_tensor * is_cur_cell,
++        const llama_ubatch * ubatch) const {
++    return kv->set_input_solokv(cell_pos, cur_tok_of_cell, is_cur_cell, ubatch, sinfos[i_cur], n_kv);
++}
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 34796ea..e8b3301 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -184,6 +184,7 @@ public:
+ 
+     std::vector<uint32_t> get_layer_ids() const;
+     ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
+ 
+     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+ 
+@@ -274,6 +275,8 @@ public:
+     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
++    bool set_input_solokv(ggml_tensor * cell_pos, ggml_tensor * cur_tok_of_cell, ggml_tensor * is_cur_cell,
++            const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv) const;
+     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+ 
+     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
+@@ -499,6 +502,12 @@ public:
+             const llama_ubatch * ubatch, uint32_t kpool) const;
+     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+ 
++    ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
++
++    bool set_input_solokv(ggml_tensor * cell_pos, ggml_tensor * cur_tok_of_cell, ggml_tensor * is_cur_cell,
++            const llama_ubatch * ubatch) const;
++
+     // see llama_kv_cache::get_prev_tokens()
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index b594a2e..cf529bf 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -34,30 +34,42 @@ llama_memory_hybrid::llama_memory_hybrid(
+                const char * attn_mmap_dir,
+     const layer_filter_cb & filter_attn_mmap) :
+     hparams(model.hparams),
+-    mem_attn(new llama_kv_cache(
+-        model,
+-        no_alloc,
+-        model.hparams,
+-        type_k,
+-        type_v,
+-        v_trans,
+-        offload,
+-        unified,
+-        kv_size,
+-        n_seq_max,
+-        n_swa,
+-        swa_type,
+-        nullptr,
+-        filter_attn == nullptr ?
+-            [&](int32_t il) { return !hparams.is_recr(il); }
+-            : filter_attn,
+-        nullptr,
+-        nullptr,
+-        "",
+-        false,
+-        attn_mmap_dir,
+-        filter_attn_mmap
+-    )),
++    hparams_attn(model.hparams),
++    mem_attn([&] {
++        if (model.solokv.enabled && model.solokv.il_fa0 >= 0 &&
++            (filter_attn == nullptr || filter_attn(model.solokv.il_fa0))) {
++            const int32_t il0 = model.solokv.il_fa0;
++            hparams_attn.n_head_kv_arr[il0] = 1;
++            hparams_attn.solokv_il          = il0;
++            hparams_attn.solokv_k_dim       = model.solokv.block_rope_dims;
++            hparams_attn.solokv_v_dim       = model.solokv.d_abs;
++            hparams_attn.rope_type          = LLAMA_ROPE_TYPE_NONE;
++        }
++        return new llama_kv_cache(
++            model,
++            no_alloc,
++            hparams_attn,
++            type_k,
++            type_v,
++            v_trans,
++            offload,
++            unified,
++            kv_size,
++            n_seq_max,
++            n_swa,
++            swa_type,
++            nullptr,
++            filter_attn == nullptr ?
++                [&](int32_t il) { return !hparams.is_recr(il); }
++                : filter_attn,
++            nullptr,
++            nullptr,
++            "",
++            false,
++            attn_mmap_dir,
++            filter_attn_mmap
++        );
++    }()),
+     mem_recr(new llama_memory_recurrent(
+         model,
+         no_alloc,
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index 305e252..b8d2d8f 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -91,6 +91,7 @@ public:
+ 
+ private:
+     const llama_hparams & hparams;
++    llama_hparams hparams_attn;
+ 
+     const std::unique_ptr<llama_kv_cache> mem_attn;
+     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 2ad84fe..1780446 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2239,6 +2239,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+ 
++    solokv.try_load_sidecar(*this, nullptr);
++
+     return true;
+ }
+ 
+@@ -3163,13 +3165,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+             };
+         }
+ 
++        const bool use_solokv = (arch == LLM_ARCH_QWEN4EXP && solokv.enabled && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP);
++        const ggml_type attn_type_k  = use_solokv ? solokv.kv_type_k() : params.type_k;
++        const ggml_type attn_type_v  = use_solokv ? solokv.kv_type_v() : params.type_v;
++        const bool      attn_v_trans = use_solokv ? false : !cparams.flash_attn;
++
+         // sparse attention over a per-token indexer cache, in its own memory type
+         return new llama_memory_hybrid_idx(
+             /* model             */ *this,
+             /* no_alloc          */ params.no_alloc,
+-            /* attn_type_k       */ params.type_k,
+-            /* attn_type_v       */ params.type_v,
+-            /* attn_v_trans      */ !cparams.flash_attn,
++            /* attn_type_k       */ attn_type_k,
++            /* attn_type_v       */ attn_type_v,
++            /* attn_v_trans      */ attn_v_trans,
+             /* attn_kv_size      */ cparams.n_ctx_seq,
+             /* attn_n_swa        */ hparams.n_swa,
+             /* attn_swa_type     */ hparams.swa_type,
+diff --git a/src/llama-model.h b/src/llama-model.h
+index ec15ae7..a0319be 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -6,6 +6,7 @@
+ #include "llama-hparams.h"
+ #include "llama-memory.h"
+ #include "llama-vocab.h"
++#include "solokv-delos.h"
+ 
+ #include <map>
+ #include <memory>
+@@ -836,6 +837,8 @@ struct llama_model {
+ 
+     llama_hadamard hdmd;
+ 
++    llama_solokv_weights solokv;
++
+     llama_weight_scales w_scales;
+ 
+     // see llama_model_set_attn_rot
+diff --git a/src/models/models.h b/src/models/models.h
+index 60c9065..4dfbc59 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3293,6 +3293,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+ 
+     class llm_graph_input_kpool;
++    class llm_graph_input_solokv;
+ 
+     void load_arch_hparams(llama_model_loader & ml) override;
+     void load_arch_tensors(llama_model_loader & ml) override;
+@@ -3351,6 +3352,23 @@ struct llama_model_qwen4exp : public llama_model_base {
+                           float   kq_scale,
+                             int   il);
+ 
++        ggml_tensor * build_attn_qsa_solokv(
++        llm_graph_input_attn_kv * inp,
++                    ggml_tensor * q_cur,
++                    ggml_tensor * k_cur,
++                    ggml_tensor * v_cur,
++                    ggml_tensor * sel,
++                    ggml_tensor * sel_rows,
++                        int64_t   n_sel,
++                          float   kq_scale,
++                            int   il);
++
++        llm_graph_input_solokv * build_inp_solokv(const llama_kv_cache_context * mctx_attn);
++
++        llm_graph_input_solokv * inp_solokv       = nullptr;
++        ggml_tensor *            solokv_c_rot_acc = nullptr;
++        ggml_tensor *            solokv_c_abs_acc = nullptr;
++
+         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
+         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 8471746..d781e12 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -371,11 +371,18 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+         nextn.hc_head_down = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_DOWN, "weight", il), { hc_dim, hc_lr }, mtp_flags);
+         nextn.hc_head_up   = create_tensor(tn(LLM_TENSOR_NEXTN_HC_HEAD_UP,   "weight", il), { hc_lr, hc_dim }, mtp_flags);
+     }
++
++    solokv.try_load_embedded(*this, ml);
+ }
+ 
+ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_memory_params & params, const llama_cparams &) const {
+     memory_layers res = get_memory_layers_trunk();
+ 
++    if (solokv.enabled && solokv.il_fa0 >= 0 && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
++        // SoloKV: collapse all 10 trunk full-attention KV caches into 1 shared slot on il_fa0
++        res.attn = [this](uint32_t il) { return (int32_t) il == solokv.il_fa0; };
++    }
++
+     if (hparams.indexer_head_size > 0) {
+         // QSA runs on the dense-attention layers only
+         res.idx = [this](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+@@ -565,6 +572,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         inp_kpool = build_inp_kpool(mctx_hyb);
+     }
+ 
++    if (model.solokv.enabled) {
++        inp_solokv = build_inp_solokv(inp->get_attn()->mctx);
++    }
++
+     ggml_tensor * inp_pos     = build_inp_pos();
+     ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+@@ -1004,6 +1015,77 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
+ }
+ 
++// SoloKV per-ubatch cell metadata: true historical RoPE positions & current-ubatch mask
++class llama_model_qwen4exp::llm_graph_input_solokv : public llm_graph_input_i {
++public:
++    llm_graph_input_solokv(const llama_kv_cache_context * mctx_attn, int32_t il_fa0) : mctx(mctx_attn), il_fa0(il_fa0) {}
++    virtual ~llm_graph_input_solokv() = default;
++
++    void set_input(const llama_ubatch * ubatch) override {
++        if (mctx == nullptr) {
++            return;
++        }
++        mctx->set_input_solokv(cell_pos_i32, cur_tok_i32, is_cur_f32, ubatch);
++        // Mirror integer arrays into F32 tensors so ggml_get_rows works identically on CUDA, Vulkan, HIP, Metal, CPU
++        const int64_t n = cell_pos_f32->ne[1];
++        const int32_t * p_src = (const int32_t *) cell_pos_i32->data;
++        const int32_t * t_src = (const int32_t *) cur_tok_i32->data;
++        float * p_dst = (float *) cell_pos_f32->data;
++        float * t_dst = (float *) cur_tok_f32->data;
++        for (int64_t i = 0; i < n; ++i) {
++            p_dst[i] = (float) p_src[i];
++            t_dst[i] = (float) t_src[i];
++        }
++    }
++
++    bool can_reuse(const llm_graph_params & params) override {
++        if (params.mctx == nullptr) {
++            return false;
++        }
++        const auto * mctx_hyb  = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
++        const auto * mctx_attn = mctx_hyb->get_attn();
++        mctx = mctx_attn;
++        const int64_t n_tot = compute_n_total(mctx_attn, il_fa0);
++        return cell_pos_f32->ne[1] == n_tot && n_tokens_built == params.ubatch.n_tokens;
++    }
++
++    static int64_t compute_n_total(const llama_kv_cache_context * mctx_attn, int32_t il_fa0) {
++        ggml_tensor * k_raw = mctx_attn->get_k_storage(il_fa0);
++        const int64_t n_stream = k_raw->ne[2];
++        return n_stream > 1 ? (k_raw->ne[1] * n_stream) : (int64_t) mctx_attn->get_n_kv();
++    }
++
++    ggml_tensor * cell_pos_i32 = nullptr; // I32 [4*n_total] (host staging)
++    ggml_tensor * cur_tok_i32  = nullptr; // I32 [n_total]   (host staging)
++    ggml_tensor * cell_pos_f32 = nullptr; // F32 [1, n_total]
++    ggml_tensor * cur_tok_f32  = nullptr; // F32 [1, n_total]
++    ggml_tensor * is_cur_f32   = nullptr; // F32 [1, n_total]
++
++    const llama_kv_cache_context * mctx = nullptr;
++    int32_t il_fa0 = -1;
++    int64_t n_total = 0;
++    uint32_t n_tokens_built = 0;
++};
++
++llama_model_qwen4exp::llm_graph_input_solokv * llama_model_qwen4exp::graph::build_inp_solokv(const llama_kv_cache_context * mctx_attn) {
++    const int32_t il0 = model.solokv.il_fa0;
++    const int64_t n_total = llm_graph_input_solokv::compute_n_total(mctx_attn, il0);
++    auto inp = std::make_unique<llm_graph_input_solokv>(mctx_attn, il0);
++    inp->n_total        = n_total;
++    inp->n_tokens_built = n_tokens;
++
++    inp->cell_pos_i32 = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4 * n_total);
++    inp->cur_tok_i32  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_total);
++    inp->cell_pos_f32 = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_total);
++    inp->cur_tok_f32  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_total);
++    inp->is_cur_f32   = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_total);
++    for (ggml_tensor * t : { inp->cell_pos_i32, inp->cur_tok_i32, inp->cell_pos_f32, inp->cur_tok_f32, inp->is_cur_f32 }) {
++        ggml_set_input(t);
++        ggml_build_forward_expand(gf, t);
++    }
++    return (llm_graph_input_solokv *) res->add_input(std::move(inp));
++}
++
+ // the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
+ // internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
+ //
+@@ -1196,8 +1278,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+         cb(sel, "indexer_sel", il);
+ 
+         // probed with the row-list attention: a backend without the op keeps the mask path
+-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
++        const bool solokv_sparse_gather = model.solokv.enabled && il < (int) n_layer &&
++                model.solokv.fa_idx_of[il] >= 0 && (n_res * (*sel_rows)->ne[1] < inp_kpool->n_kv);
++        if (!solokv_sparse_gather) {
++            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
++            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
++        }
+ 
+         return sel;
+     }
+@@ -1357,6 +1443,151 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+     return cur;
+ }
+ 
++// SoloKV/DELOS single-slot shared KV attention for QSA layers (Dual-Path: sealed history from il_fa0 + exact current ubatch)
++ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_solokv(
++        llm_graph_input_attn_kv * inp,
++        ggml_tensor *             q_cur,
++        ggml_tensor *             k_cur,
++        ggml_tensor *             v_cur,
++        ggml_tensor *             sel,
++        ggml_tensor *             sel_rows,
++        int64_t                   n_sel,
++        float                     kq_scale,
++        int                       il) {
++    const auto & skv = model.solokv;
++    const int32_t fa_idx = skv.fa_idx_of[il];
++    const int32_t il0    = skv.il_fa0;
++    const int64_t hd     = hparams.n_embd_head_k(il);
++    const int64_t G      = hparams.n_head_kv(il);
++    const int64_t d_rot  = skv.d_rot;
++    const int64_t d_nope = skv.d_nope;
++
++    if (q_cur->type == GGML_TYPE_BF16) {
++        q_cur = ggml_cast(ctx0, q_cur, GGML_TYPE_F32);
++    }
++
++    ggml_build_forward_expand(gf, q_cur);
++    ggml_build_forward_expand(gf, v_cur);
++    ggml_build_forward_expand(gf, k_cur);
++    if (sel_rows) {
++        ggml_build_forward_expand(gf, sel_rows);
++        ggml_build_forward_expand(gf, sel);
++    }
++
++    const auto * mctx_cur = inp->mctx;
++    ggml_tensor * C_rot_raw = mctx_cur->get_k_storage(il0); // [block_rope_dims, kv_size, n_stream]
++    ggml_tensor * C_abs_raw = mctx_cur->get_v_storage(il0); // [d_abs,           kv_size, n_stream]
++    const int64_t n_total   = inp_solokv->n_total;
++    ggml_tensor * C_rot_2d  = ggml_reshape_2d(ctx0, C_rot_raw, C_rot_raw->ne[0], C_rot_raw->ne[1] * C_rot_raw->ne[2]);
++    ggml_tensor * C_abs_2d  = ggml_reshape_2d(ctx0, C_abs_raw, C_abs_raw->ne[0], C_abs_raw->ne[1] * C_abs_raw->ne[2]);
++
++    // Pad current ubatch K/V with 1 zero sentinel row at index n_tokens for non-current cells
++    ggml_tensor * k_cur_2d  = ggml_reshape_2d(ctx0, ggml_cont(ctx0, qwen4exp_to_type(ctx0, k_cur, GGML_TYPE_F32)), hd * G, n_tokens);
++    ggml_tensor * v_cur_2d  = ggml_reshape_2d(ctx0, ggml_cont(ctx0, qwen4exp_to_type(ctx0, v_cur, GGML_TYPE_F32)), hd * G, n_tokens);
++    ggml_tensor * k_cur_pad = ggml_pad(ctx0, k_cur_2d, 0, 1, 0, 0); // [hd*G, n_tokens + 1]
++    ggml_tensor * v_cur_pad = ggml_pad(ctx0, v_cur_2d, 0, 1, 0, 0); // [hd*G, n_tokens + 1]
++
++    auto reconstruct_for_indices = [&](ggml_tensor * idx_1d, int64_t n_items) -> std::pair<ggml_tensor *, ggml_tensor *> {
++        // Gather quantized shared latents [r_dim, n_items] and [d_abs, n_items] (ggml_get_rows dequantizes Q8_0/Q4_0 natively)
++        ggml_tensor * c_rot_sel = ggml_get_rows(ctx0, C_rot_2d, idx_1d);
++        ggml_tensor * c_abs_sel = ggml_get_rows(ctx0, C_abs_2d, idx_1d);
++
++        // Dual-Path indices & mask shared by K and V
++        ggml_tensor * tok_f  = ggml_get_rows(ctx0, inp_solokv->cur_tok_f32, idx_1d); // [1, n_items]
++        ggml_tensor * tok_i  = ggml_reshape_1d(ctx0, ggml_cast(ctx0, tok_f, GGML_TYPE_I32), n_items);
++        ggml_tensor * m_cur  = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, inp_solokv->is_cur_f32, idx_1d), 1, 1, n_items);
++        ggml_tensor * m_hist = ggml_scale_bias(ctx0, m_cur, -1.0f, 1.0f);
++
++        // Phase A: Reconstruct K -> blend -> cast to F16 & expand first so K F32 temporaries free before V!
++        ggml_tensor * k_rot_pre = ggml_mul_mat(ctx0, skv.d_k_rope[fa_idx], c_rot_sel); // [G*d_rot, n_items]
++        k_rot_pre = ggml_reshape_3d(ctx0, k_rot_pre, d_rot, G, n_items);
++
++        ggml_tensor * pos_f = ggml_get_rows(ctx0, inp_solokv->cell_pos_f32, idx_1d); // [1, n_items]
++        ggml_tensor * pos_1 = ggml_reshape_1d(ctx0, ggml_cast(ctx0, pos_f, GGML_TYPE_I32), n_items);
++        ggml_tensor * pos_4 = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ggml_repeat_4d(ctx0, pos_1, n_items, 4, 1, 1)), 4 * n_items);
++        ggml_tensor * k_rot_hist = build_rope(k_rot_pre, pos_4, il); // [d_rot, G, n_items]
++
++        ggml_tensor * k_hist = nullptr;
++        if (d_nope > 0 && skv.d_k_nope[fa_idx]) {
++            ggml_tensor * k_nope_hist = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, skv.d_k_nope[fa_idx], c_abs_sel), d_nope, G, n_items);
++            k_hist = ggml_concat(ctx0, k_rot_hist, k_nope_hist, 0); // [hd, G, n_items]
++        } else {
++            k_hist = k_rot_hist;
++        }
++        ggml_tensor * k_csel = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, k_cur_pad, tok_i), hd, G, n_items);
++        ggml_tensor * k_fin  = ggml_cast(ctx0,
++                ggml_add(ctx0, ggml_mul(ctx0, k_hist, m_hist), ggml_mul(ctx0, k_csel, m_cur)),
++                GGML_TYPE_F16);
++        ggml_build_forward_expand(gf, k_fin);
++
++        // Phase B: Reconstruct V -> blend -> cast to F16 & expand
++        ggml_tensor * v_hist = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, skv.d_v[fa_idx], c_abs_sel), hd, G, n_items);
++        ggml_tensor * v_csel = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, v_cur_pad, tok_i), hd, G, n_items);
++        ggml_tensor * v_fin  = ggml_cast(ctx0,
++                ggml_add(ctx0, ggml_mul(ctx0, v_hist, m_hist), ggml_mul(ctx0, v_csel, m_cur)),
++                GGML_TYPE_F16);
++        ggml_build_forward_expand(gf, v_fin);
++
++        return { k_fin, v_fin };
++    };
++
++    ggml_tensor * cur = nullptr;
++    if (sel_rows) {
++        const int64_t n_res    = sel_rows->ne[0];
++        const int64_t n_groups = sel_rows->ne[1];
++        const int64_t n_group  = sel->ne[1] / n_groups;
++        const int64_t n_tot    = n_res * n_groups;
++        const int64_t n_kv_cur = mctx_cur->get_n_kv();
++
++        sel = ggml_reshape_4d(ctx0, sel, n_res, n_group, 1, n_groups);
++        ggml_tensor * q_pad = ggml_pad(ctx0, q_cur, 0, 0, n_group * n_groups - n_tokens, 0);
++
++        if (n_kv_cur <= n_tot) {
++            // Reconstruct only the n_kv_cur unique cache cells in F16 and pass sel_rows directly to build_attn_mha
++            ggml_tensor * ar = ggml_arange(ctx0, 0.0f, (float) n_kv_cur, 1.0f);
++            ggml_tensor * idx_all = ggml_cast(ctx0, ar, GGML_TYPE_I32);
++            auto [k_fin, v_fin] = reconstruct_for_indices(idx_all, n_kv_cur);
++            k_fin = ggml_reshape_4d(ctx0, k_fin, hd, G, n_kv_cur, 1);
++            v_fin = ggml_reshape_4d(ctx0, v_fin, hd, G, n_kv_cur, 1);
++            cur = build_attn_mha(q_pad, k_fin, v_fin, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
++        } else {
++            // Long-context decode (n_tot = top_k << n_kv_cur): gather & reconstruct only the n_tot selected sparse cells
++            ggml_tensor * sel_f    = ggml_cast(ctx0, ggml_reshape_1d(ctx0, sel_rows, n_tot), GGML_TYPE_F32);
++            ggml_tensor * sel_safe = ggml_cast(ctx0, ggml_clamp(ctx0, sel_f, 0.0f, (float) (n_total - 1)), GGML_TYPE_I32);
++            auto [k_fin, v_fin] = reconstruct_for_indices(sel_safe, n_tot);
++            k_fin = ggml_reshape_4d(ctx0, k_fin, hd, G, n_res, n_groups);
++            v_fin = ggml_reshape_4d(ctx0, v_fin, hd, G, n_res, n_groups);
++            cur = build_attn_mha(q_pad, k_fin, v_fin, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
++        }
++        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
++    } else {
++        const int64_t n_kv_cur = mctx_cur->get_n_kv();
++        const int64_t n_stream = C_rot_raw->ne[2];
++        const int64_t n_items  = n_kv_cur * n_stream;
++        ggml_tensor * ar = ggml_arange(ctx0, 0.0f, (float) n_items, 1.0f);
++        ggml_tensor * idx_all = ggml_cast(ctx0, ar, GGML_TYPE_I32);
++
++        auto [k_fin, v_fin] = reconstruct_for_indices(idx_all, n_items);
++        k_fin = ggml_reshape_4d(ctx0, k_fin, hd, G, n_kv_cur, n_stream);
++        v_fin = ggml_reshape_4d(ctx0, v_fin, hd, G, n_kv_cur, n_stream);
++
++        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1] / n_stream, 1, n_stream);
++        cur = build_attn_mha(q_cur, k_fin, v_fin, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
++    }
++    cb(cur, "kqv_out", il);
++
++    // Ensure attention reads complete BEFORE sealing layer fa_idx == L_fa - 1 into the shared slot
++    ggml_build_forward_expand(gf, cur);
++    if (il == skv.il_fa_last && solokv_c_rot_acc && solokv_c_abs_acc) {
++        ggml_tensor * c_r_3d = ggml_reshape_3d(ctx0, solokv_c_rot_acc, skv.block_rope_dims, 1, n_tokens);
++        ggml_tensor * c_a_3d = ggml_reshape_3d(ctx0, solokv_c_abs_acc, skv.d_abs,           1, n_tokens);
++        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, c_r_3d, inp->get_k_idxs(), il0));
++        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, c_a_3d, inp->get_v_idxs(), il0));
++    }
++
++    return cur;
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         llm_graph_input_attn_kv * inp,
+         const llama_memory_hybrid_idx_context * mctx_hyb,
+@@ -1406,6 +1637,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+ 
+     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+ 
++    const bool use_solokv = model.solokv.enabled && inp != nullptr && il < n_layer && model.solokv.fa_idx_of[il] >= 0;
++    if (use_solokv) {
++        const auto & skv = model.solokv;
++        const int32_t fa_idx = skv.fa_idx_of[il];
++        ggml_tensor * k_pre_f32 = qwen4exp_to_type(ctx0, Kcur, GGML_TYPE_F32);
++        ggml_tensor * v_pre_f32 = qwen4exp_to_type(ctx0, Vcur, GGML_TYPE_F32);
++
++        ggml_tensor * kr_pre = ggml_reshape_2d(ctx0,
++                ggml_cont(ctx0, ggml_view_3d(ctx0, k_pre_f32, skv.d_rot, n_head_kv, n_tokens, k_pre_f32->nb[1], k_pre_f32->nb[2], 0)),
++                (int64_t) skv.d_rot * n_head_kv, n_tokens);
++        ggml_tensor * dc_r = ggml_mul_mat(ctx0, skv.e_k_rope[fa_idx], kr_pre);
++
++        ggml_tensor * v_flat = ggml_reshape_2d(ctx0, ggml_cont(ctx0, v_pre_f32), n_embd_head * n_head_kv, n_tokens);
++        ggml_tensor * dc_a = ggml_mul_mat(ctx0, skv.e_v[fa_idx], v_flat);
++        if (skv.d_nope > 0 && skv.e_k_nope[fa_idx]) {
++            ggml_tensor * kn_pre = ggml_reshape_2d(ctx0,
++                    ggml_cont(ctx0, ggml_view_3d(ctx0, k_pre_f32, skv.d_nope, n_head_kv, n_tokens,
++                            k_pre_f32->nb[1], k_pre_f32->nb[2], skv.d_rot * ggml_element_size(k_pre_f32))),
++                    (int64_t) skv.d_nope * n_head_kv, n_tokens);
++            dc_a = ggml_add(ctx0, dc_a, ggml_mul_mat(ctx0, skv.e_k_nope[fa_idx], kn_pre));
++        }
++
++        solokv_c_rot_acc = solokv_c_rot_acc ? ggml_add(ctx0, solokv_c_rot_acc, dc_r) : dc_r;
++        solokv_c_abs_acc = solokv_c_abs_acc ? ggml_add(ctx0, solokv_c_abs_acc, dc_a) : dc_a;
++    }
++
+     // Apply IMRoPE
+     Qcur = build_rope(Qcur, inp_pos, il);
+     Kcur = build_rope(Kcur, inp_pos, il);
+@@ -1424,7 +1681,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
+         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+     } else if (sel) {
+-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
++        cur = use_solokv
++            ? build_attn_qsa_solokv(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il)
++            : build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+     } else {
+         cur = build_attn(inp,
+                     nullptr, nullptr,
+diff --git a/src/solokv-delos.cpp b/src/solokv-delos.cpp
+new file mode 100644
+index 0000000..cdcbcf0
+--- /dev/null
++++ b/src/solokv-delos.cpp
+@@ -0,0 +1,334 @@
++// SoloKV / DELOS: Depth-Independent KV Caching for Pretrained Language Models
++// Paper: Ma, Alexios (2026), DOI: 10.5281/zenodo.25782297
++// SPDX-License-Identifier: Apache-2.0
++#include "solokv-delos.h"
++
++#include "gguf.h"
++#include "llama-impl.h"
++#include "llama-model.h"
++#include "llama-model-loader.h"
++
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <stdexcept>
++
++static ggml_type solokv_quant_to_ggml_type(const std::string & q) {
++    if (q == "bf16" || q == "f16" || q == "fp16") {
++        return GGML_TYPE_F16;
++    }
++    if (q == "fp8_e4m3" || q == "fp8" || q == "q8_0") {
++        return GGML_TYPE_Q8_0;
++    }
++    if (q == "int4_g64" || q == "int4" || q == "q4_0") {
++        return GGML_TYPE_Q4_0;
++    }
++    return GGML_TYPE_Q8_0;
++}
++
++static bool solokv_disabled_by_env() {
++    const char * dis = std::getenv("SOLOKV_DISABLE");
++    return dis != nullptr && (std::strcmp(dis, "1") == 0 || std::strcmp(dis, "true") == 0);
++}
++
++llama_solokv_weights::llama_solokv_weights() {
++    fa_idx_of.fill(-1);
++}
++
++llama_solokv_weights::~llama_solokv_weights() {
++    reset();
++}
++
++void llama_solokv_weights::reset() {
++    if (buf_sidecar != nullptr) {
++        ggml_backend_buffer_free(buf_sidecar);
++        buf_sidecar = nullptr;
++    }
++    if (ctx_sidecar != nullptr) {
++        ggml_free(ctx_sidecar);
++        ctx_sidecar = nullptr;
++    }
++    e_k_rope.clear();
++    d_k_rope.clear();
++    e_k_nope.clear();
++    d_k_nope.clear();
++    e_v.clear();
++    d_v.clear();
++    fa_idx_of.fill(-1);
++    il_fa0     = -1;
++    il_fa_last = -1;
++    enabled    = false;
++    from_embedded = false;
++}
++
++void llama_solokv_weights::init_layer_map(const llama_hparams & hparams) {
++    fa_idx_of.fill(-1);
++    il_fa0     = -1;
++    il_fa_last = -1;
++    int32_t fa = 0;
++    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
++        if (!hparams.is_recr(il)) {
++            if (il_fa0 < 0) {
++                il_fa0 = (int32_t) il;
++            }
++            il_fa_last    = (int32_t) il;
++            fa_idx_of[il] = fa++;
++        }
++    }
++}
++
++ggml_type llama_solokv_weights::kv_type_k() const {
++    return solokv_quant_to_ggml_type(quant_rope);
++}
++
++ggml_type llama_solokv_weights::kv_type_v() const {
++    return solokv_quant_to_ggml_type(quant_abs);
++}
++
++bool llama_solokv_weights::try_load_embedded(llama_model & model, llama_model_loader & ml) {
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        return false;
++    }
++    const int64_t kv_ver = gguf_find_key(ml.metadata, "solokv.version");
++    if (kv_ver < 0) {
++        return false;
++    }
++    auto get_u32 = [&](const char * k) -> uint32_t {
++        const int64_t idx = gguf_find_key(ml.metadata, k);
++        if (idx < 0) {
++            throw std::runtime_error(format("SoloKV embedded GGUF missing key '%s'", k));
++        }
++        return gguf_get_val_u32(ml.metadata, idx);
++    };
++    auto get_str = [&](const char * k) -> std::string {
++        const int64_t idx = gguf_find_key(ml.metadata, k);
++        return idx < 0 ? "" : std::string(gguf_get_val_str(ml.metadata, idx));
++    };
++
++    reset();
++    init_layer_map(model.hparams);
++
++    l_fa            = get_u32("solokv.l_fa");
++    n_head_kv       = get_u32("solokv.n_head_kv");
++    head_dim        = get_u32("solokv.head_dim");
++    d_rot           = get_u32("solokv.d_rot");
++    d_nope          = get_u32("solokv.d_nope");
++    d_slot          = get_u32("solokv.d_slot");
++    block_rope_dims = get_u32("solokv.block_rope_dims");
++    d_abs           = get_u32("solokv.d_abs");
++    tier            = get_str("solokv.tier");
++    quant_rope      = get_str("solokv.quant_rope");
++    quant_abs       = get_str("solokv.quant_abs");
++    model_id        = get_str("solokv.model_id");
++
++    // Always create the embedded tensors so llama_model_loader's tensor count matches,
++    // even if SOLOKV_DISABLE=1 is set for baseline A/B testing on the same file.
++    ggml_backend_buffer_type_t buft = model.select_buft(il_fa0 >= 0 ? il_fa0 : 0);
++    const llama_model_loader::ctx_key key { buft, false };
++    auto it_ctx = ml.ctx_map.find(key);
++    ggml_context * ctx = nullptr;
++    if (it_ctx == ml.ctx_map.end()) {
++        int max_n_tensors = ml.n_tensors + 1 + (int) model.hparams.n_layer() * 2 + 128;
++        ggml_init_params gparams = {
++            /*.mem_size   =*/ ggml_tensor_overhead() * (size_t) max_n_tensors,
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ctx = ggml_init(gparams);
++        if (!ctx) {
++            throw std::runtime_error("SoloKV failed to create ggml context for embedded projections");
++        }
++        ml.ctx_map.emplace(key, ctx);
++    } else {
++        ctx = it_ctx->second.get();
++    }
++
++    auto load_emb_tensor = [&](const std::string & name, int64_t ne0, int64_t ne1) -> ggml_tensor * {
++        const ggml_tensor * cur = ml.check_tensor_dims(name, { ne0, ne1 }, true, false);
++        ggml_tensor * t = ggml_dup_tensor(ctx, cur);
++        ggml_set_name(t, name.c_str());
++        ml.n_created++;
++        return t;
++    };
++
++    e_k_rope.resize(l_fa, nullptr);
++    d_k_rope.resize(l_fa, nullptr);
++    e_k_nope.resize(l_fa, nullptr);
++    d_k_nope.resize(l_fa, nullptr);
++    e_v.resize(l_fa, nullptr);
++    d_v.resize(l_fa, nullptr);
++
++    const int64_t D_kr = (int64_t) n_head_kv * d_rot;
++    const int64_t D_kn = (int64_t) n_head_kv * d_nope;
++    const int64_t D_kv = (int64_t) n_head_kv * head_dim;
++
++    for (uint32_t l = 0; l < l_fa; ++l) {
++        e_k_rope[l] = load_emb_tensor(format("solokv.fa.%u.e_k_rope", l), D_kr, (int64_t) block_rope_dims);
++        d_k_rope[l] = load_emb_tensor(format("solokv.fa.%u.d_k_rope", l), (int64_t) block_rope_dims, D_kr);
++        if (d_nope > 0) {
++            e_k_nope[l] = load_emb_tensor(format("solokv.fa.%u.e_k_nope", l), D_kn, (int64_t) d_abs);
++            d_k_nope[l] = load_emb_tensor(format("solokv.fa.%u.d_k_nope", l), (int64_t) d_abs, D_kn);
++        }
++        e_v[l] = load_emb_tensor(format("solokv.fa.%u.e_v", l), D_kv, (int64_t) d_abs);
++        d_v[l] = load_emb_tensor(format("solokv.fa.%u.d_v", l), (int64_t) d_abs, D_kv);
++    }
++
++    if (solokv_disabled_by_env()) {
++        LLAMA_LOG_INFO("[SoloKV-ggml] embedded projections detected but SOLOKV_DISABLE=1 is set; running standard baseline KV.\n");
++        enabled = false;
++        from_embedded = true;
++        return false;
++    }
++
++    enabled       = true;
++    from_embedded = true;
++    LLAMA_LOG_INFO("[SoloKV-ggml] auto-activated embedded SoloKV (tier=%s, d_slot=%u [rot=%u/%s, abs=%u/%s], L_fa=%u -> 1 shared slot on layer %d)\n",
++        tier.c_str(), d_slot, block_rope_dims, ggml_type_name(kv_type_k()), d_abs, ggml_type_name(kv_type_v()), l_fa, il_fa0);
++    return true;
++}
++
++bool llama_solokv_weights::try_load_sidecar(llama_model & model, const char * path_override) {
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        return false;
++    }
++    if (solokv_disabled_by_env()) {
++        return false;
++    }
++    const char * env_path = (path_override && path_override[0] != '\0') ? path_override : std::getenv("SOLOKV_CACHES");
++    if (env_path == nullptr || env_path[0] == '\0') {
++        return enabled;
++    }
++
++    // Sidecar overrides any embedded projections if explicitly specified
++    if (from_embedded) {
++        e_k_rope.clear();
++        d_k_rope.clear();
++        e_k_nope.clear();
++        d_k_nope.clear();
++        e_v.clear();
++        d_v.clear();
++        from_embedded = false;
++        enabled = false;
++    } else {
++        reset();
++    }
++
++    path = env_path;
++    struct ggml_context * meta_ctx = nullptr;
++    struct gguf_init_params gparams = { /*.no_alloc =*/ true, /*.ctx =*/ &meta_ctx };
++    struct gguf_context * gctx = gguf_init_from_file(path.c_str(), gparams);
++    if (gctx == nullptr || meta_ctx == nullptr) {
++        if (gctx) gguf_free(gctx);
++        if (meta_ctx) ggml_free(meta_ctx);
++        throw std::runtime_error(format("[SoloKV-ggml] failed to open sidecar GGUF '%s'", path.c_str()));
++    }
++
++    auto get_u32 = [&](const char * k) -> uint32_t {
++        const int64_t idx = gguf_find_key(gctx, k);
++        if (idx < 0) {
++            gguf_free(gctx);
++            ggml_free(meta_ctx);
++            throw std::runtime_error(format("[SoloKV-ggml] sidecar '%s' missing key '%s'", path.c_str(), k));
++        }
++        return gguf_get_val_u32(gctx, idx);
++    };
++    auto get_str = [&](const char * k) -> std::string {
++        const int64_t idx = gguf_find_key(gctx, k);
++        return idx < 0 ? "" : std::string(gguf_get_val_str(gctx, idx));
++    };
++
++    init_layer_map(model.hparams);
++    l_fa            = get_u32("solokv.l_fa");
++    n_head_kv       = get_u32("solokv.n_head_kv");
++    head_dim        = get_u32("solokv.head_dim");
++    d_rot           = get_u32("solokv.d_rot");
++    d_nope          = get_u32("solokv.d_nope");
++    d_slot          = get_u32("solokv.d_slot");
++    block_rope_dims = get_u32("solokv.block_rope_dims");
++    d_abs           = get_u32("solokv.d_abs");
++    tier            = get_str("solokv.tier");
++    quant_rope      = get_str("solokv.quant_rope");
++    quant_abs       = get_str("solokv.quant_abs");
++    model_id        = get_str("solokv.model_id");
++
++    // Validate against trunk architecture
++    uint32_t actual_fa = 0;
++    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
++        if (!model.hparams.is_recr(il)) actual_fa++;
++    }
++    if (l_fa != actual_fa || n_head_kv != model.hparams.n_head_kv(il_fa0) || head_dim != model.hparams.n_embd_head_k(il_fa0)) {
++        gguf_free(gctx);
++        ggml_free(meta_ctx);
++        throw std::runtime_error(format(
++            "[SoloKV-ggml] sidecar shape mismatch: file has L_fa=%u G=%u hd=%u, model has L_fa=%u G=%u hd=%u",
++            l_fa, n_head_kv, head_dim, actual_fa, model.hparams.n_head_kv(il_fa0), model.hparams.n_embd_head_k(il_fa0)));
++    }
++
++    // Allocate backend buffer on il_fa0's device
++    ggml_backend_buffer_type_t buft = model.select_buft(il_fa0 >= 0 ? il_fa0 : 0);
++    ctx_sidecar = meta_ctx;
++    buf_sidecar = ggml_backend_alloc_ctx_tensors_from_buft(ctx_sidecar, buft);
++    if (buf_sidecar == nullptr) {
++        gguf_free(gctx);
++        reset();
++        throw std::runtime_error("[SoloKV-ggml] failed to allocate backend buffer for sidecar projections");
++    }
++
++    // Read tensor payloads from file and upload to backend
++    std::ifstream fin(path, std::ios::binary);
++    if (!fin) {
++        gguf_free(gctx);
++        reset();
++        throw std::runtime_error(format("[SoloKV-ggml] cannot read sidecar file '%s'", path.c_str()));
++    }
++    const size_t data_offset = gguf_get_data_offset(gctx);
++    const int64_t n_tensors  = gguf_get_n_tensors(gctx);
++    std::vector<uint8_t> tmp_buf;
++    for (int64_t i = 0; i < n_tensors; ++i) {
++        const char * tname = gguf_get_tensor_name(gctx, i);
++        ggml_tensor * t    = ggml_get_tensor(ctx_sidecar, tname);
++        if (!t) {
++            continue;
++        }
++        const size_t off   = data_offset + gguf_get_tensor_offset(gctx, i);
++        const size_t nb    = ggml_nbytes(t);
++        tmp_buf.resize(nb);
++        fin.seekg((std::streamoff) off, std::ios::beg);
++        fin.read(reinterpret_cast<char *>(tmp_buf.data()), (std::streamsize) nb);
++        if (!fin) {
++            gguf_free(gctx);
++            reset();
++            throw std::runtime_error(format("[SoloKV-ggml] truncated tensor '%s' in '%s'", tname, path.c_str()));
++        }
++        ggml_backend_tensor_set(t, tmp_buf.data(), 0, nb);
++    }
++
++    e_k_rope.resize(l_fa, nullptr);
++    d_k_rope.resize(l_fa, nullptr);
++    e_k_nope.resize(l_fa, nullptr);
++    d_k_nope.resize(l_fa, nullptr);
++    e_v.resize(l_fa, nullptr);
++    d_v.resize(l_fa, nullptr);
++
++    for (uint32_t l = 0; l < l_fa; ++l) {
++        e_k_rope[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.e_k_rope", l).c_str());
++        d_k_rope[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.d_k_rope", l).c_str());
++        if (d_nope > 0) {
++            e_k_nope[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.e_k_nope", l).c_str());
++            d_k_nope[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.d_k_nope", l).c_str());
++        }
++        e_v[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.e_v", l).c_str());
++        d_v[l] = ggml_get_tensor(ctx_sidecar, format("solokv.fa.%u.d_v", l).c_str());
++        if (!e_k_rope[l] || !d_k_rope[l] || !e_v[l] || !d_v[l] || (d_nope > 0 && (!e_k_nope[l] || !d_k_nope[l]))) {
++            gguf_free(gctx);
++            reset();
++            throw std::runtime_error(format("[SoloKV-ggml] missing projection tensors for layer %u in '%s'", l, path.c_str()));
++        }
++    }
++
++    gguf_free(gctx);
++    enabled = true;
++    LLAMA_LOG_INFO("[SoloKV-ggml] loaded sidecar '%s' (tier=%s, d_slot=%u [rot=%u/%s, abs=%u/%s], L_fa=%u -> 1 shared slot on layer %d)\n",
++        path.c_str(), tier.c_str(), d_slot, block_rope_dims, ggml_type_name(kv_type_k()), d_abs, ggml_type_name(kv_type_v()), l_fa, il_fa0);
++    return true;
++}
+diff --git a/src/solokv-delos.h b/src/solokv-delos.h
+new file mode 100644
+index 0000000..12a2894
+--- /dev/null
++++ b/src/solokv-delos.h
+@@ -0,0 +1,66 @@
++// SoloKV / DELOS: Depth-Independent KV Caching for Pretrained Language Models
++// Paper: Ma, Alexios (2026), DOI: 10.5281/zenodo.25782297
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "llama-hparams.h"
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++struct llama_model;
++class llama_model_loader;
++
++struct llama_solokv_weights {
++    bool enabled = false;
++    bool from_embedded = false;
++
++    std::string path;
++    std::string model_id;
++    std::string tier;
++    std::string quant_rope;
++    std::string quant_abs;
++
++    uint32_t l_fa            = 0;
++    uint32_t n_head_kv       = 0;
++    uint32_t head_dim        = 0;
++    uint32_t d_rot           = 0;
++    uint32_t d_nope          = 0;
++    uint32_t d_slot          = 0;
++    uint32_t block_rope_dims = 0;
++    uint32_t d_abs           = 0;
++
++    int32_t il_fa0     = -1;
++    int32_t il_fa_last = -1;
++    std::array<int32_t, LLAMA_MAX_LAYERS> fa_idx_of;
++
++    std::vector<ggml_tensor *> e_k_rope;
++    std::vector<ggml_tensor *> d_k_rope;
++    std::vector<ggml_tensor *> e_k_nope;
++    std::vector<ggml_tensor *> d_k_nope;
++    std::vector<ggml_tensor *> e_v;
++    std::vector<ggml_tensor *> d_v;
++
++    // Owned resources when loaded from a sidecar .gguf
++    ggml_context *        ctx_sidecar = nullptr;
++    ggml_backend_buffer_t buf_sidecar = nullptr;
++
++    llama_solokv_weights();
++    ~llama_solokv_weights();
++
++    llama_solokv_weights(const llama_solokv_weights &) = delete;
++    llama_solokv_weights & operator=(const llama_solokv_weights &) = delete;
++
++    void reset();
++    void init_layer_map(const llama_hparams & hparams);
++
++    ggml_type kv_type_k() const;
++    ggml_type kv_type_v() const;
++
++    bool try_load_embedded(llama_model & model, llama_model_loader & ml);
++    bool try_load_sidecar(llama_model & model, const char * path_override = nullptr);
++};

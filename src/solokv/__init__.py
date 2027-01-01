@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _LAZY: dict[str, str] = {
     "SoloKVBackbone": ".backbone",
@@ -17,6 +17,9 @@ _LAZY: dict[str, str] = {
     "sanitize_model_id": ".codec",
     "SoloKVEngine": ".engine",
     "mount_solokv": ".engine",
+    "export_safetensors_to_gguf": ".gguf_export",
+    "export_caches_to_gguf": ".gguf_export",
+    "embed_solokv_into_gguf": ".gguf_export",
     "SoloKVPagedLayout": ".vllm_plugin",
     "enable_solokv_vllm": ".vllm_plugin",
     "plan_serve": ".plan",

@@ -1,6 +1,8 @@
-# SoloKV Benchmark & Fidelity Reference · Qwen4-35B-A3B
+# SoloKV Benchmark & Fidelity Reference
 
-This document details the throughput, single-GPU capacity, long-context retrieval, and autoregressive distribution fidelity measurements for **SoloKV** on Qwen4-35B-A3B, evaluated with frozen base weights across vLLM 0.36.0 and step-by-step `S=1` teacher-student verification.
+This document details the throughput, single-GPU capacity, long-context retrieval, and autoregressive distribution fidelity measurements for **SoloKV**, evaluated with frozen base weights across vLLM 0.36.0, native `llama.cpp` CUDA, and step-by-step `S=1` teacher-student verification.
+
+**Tiered Evaluation Protocol**: Full downstream task suites (`GSM8K`, `HumanEval`, and multi-depth `8K–256K` NIAH matrices) establish cross-scale architectural baselines on anchor models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` 125B-A5B); subsequent routine model adaptations report standardized fast-verification metrics (`PPL / KLD` fidelity, long-context passkey check, and physical KV footprint).
 
 For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)).
 
@@ -82,3 +84,27 @@ Measured over 1,024 step-by-step `S=1` decode tokens conditioned on a 1,024-toke
 | `SoloKV-FP8` | 10× | 2,242 | 2,256 | 3.0202 | 0.0273 | 93.16% | 99.22% |
 | `SoloKV-INT4` | 20× | 1,180 | 1,200 | 3.0548 | 0.0292 | 92.97% | 99.51% |
 | `SoloKV-Extreme` | 40× | 576 | 592 | 3.0845 | 0.0369 | 91.89% | 98.93% |
+
+---
+
+## 5. Native `llama.cpp` / GGUF Verification (`Qwen4-35B-A3B` & `Qwen3.8-Flash-Next` 125B-A5B)
+
+Evaluated end-to-end on `NVIDIA A100-SXM4-40GB` using SoloKV's native `ggml` / `llama.cpp` CUDA integration ([`integrations/llama.cpp/`](../integrations/llama.cpp/README.md)).
+
+### 5.1 `Qwen4-35B-A3B` (`UD-Q4_K_M`, 10 QSA Layers -> 1 Shared KV Slot)
+
+| Configuration | Nominal KV Ratio | WikiText-2 PPL | GSM8K (100) | HumanEval (64) | 8K–256K NIAH (15 Cells) | 256K Attention KV |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official 10-Layer KV | 1× | 6.4656 | 96/100 (96.0%) | 59/64 (92.2%) | 15/15 (100%) | 5,140.0 MiB |
+| `SoloKV-FP8` (`Q8_0` slot) | 10× | **6.4025** | **96/100 (96.0%)** | **60/64 (93.8%)** | **15/15 (100%)** | **591.3 MiB** |
+| `SoloKV-INT4` (`Q4_0` slot, embedded) | 20× | **6.4226** | **95/100 (95.0%)** | **60/64 (93.8%)** | **15/15 (100%)** | **313.2 MiB (16.4×)** |
+
+- **Under 8 GB GPU VRAM at Full `256K` Context**: Loading embedded `Qwen4-35B-A3B-UD-Q4_K_M-SoloKV-INT4` with `-c 262144 -ngl 99 -ncmoe 40` (zero `--solokv-caches` flag) auto-activates SoloKV and holds total GPU VRAM at **`7,818–7,850 MiB` (`7.63–7.67 GiB < 8 GB`)** at full `256K` context (`18.1 tok/s`).
+
+### 5.2 `Qwen3.8-Flash-Next` (`125B-A5B`, `UD-IQ4_XS`, 12 QSA Layers -> 1 Shared KV Slot)
+
+| Configuration | Nominal KV Ratio | WikiText-2 PPL | GSM8K (60) | HumanEval (64) | 8K–256K NIAH | 256K Attention KV |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Official 12-Layer KV | 1× | 2.9330 | 52/60 (86.7%) | 61/64 (95.3%) | 5/5 (100%) | 6,168.0 MiB |
+| `SoloKV-FP8` (`Q8_0` slot) | 12× | **3.0688** | **54/60 (90.0%)** | **61/64 (95.3%)** | **10/10 (100%)** | **591.3 MiB (10.4×)** |
+| `SoloKV-INT4` (`Q4_0` slot) | 24× | **3.0859** | **56/60 (93.3%)** | **62/64 (96.9%)** | **10/10 (100%)** | **313.2 MiB (19.7×)** |

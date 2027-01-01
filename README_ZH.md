@@ -11,7 +11,7 @@
   <a href="#项目概览">项目概览</a> ·
   <a href="#最新动态">最新动态</a> ·
   <a href="#快速开始">快速开始</a> ·
-  <a href="#首发旗舰适配--qwen4-35b-a3b">Qwen4-35B-A3B</a> ·
+  <a href="#官方成品模型仓库">成品模型</a> ·
   <a href="#实测数据">实测数据</a> ·
   <a href="#社区生态与硬件实测">社区生态</a> ·
   <a href="#架构支持与社区贡献">架构支持</a> ·
@@ -55,6 +55,7 @@
 
 ## 最新动态
 
+- **[2027-01] SoloKV v0.3 · 新增 `Qwen3.8-Flash-Next`（125B-A5B）与原生 `llama.cpp / GGUF` 支持**：发布原生 `ggml / llama.cpp` 单槽共享缓存补丁（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)）、`solokv export-gguf` / `solokv embed-gguf` 命令行工具，以及 `Qwen3.8-Flash-Next`（125B-A5B，12 层全局注意力合并为唯一共享槽：`8K–256K` 大海捞针 `100%`、`GSM8K 93.3%`、`HumanEval 96.9%`、`256K` 注意力 KV 由 `6,168 MiB` 压至 `313.2 MiB`）官方四档权重与原生模型。`Qwen4-35B-A3B` 嵌入式 GGUF 配合 `-ncmoe 40` 可在 **`7.63 GiB`（`< 8 GB`）显存内跑满 `256K` 上下文**。
 - **[2026-12] 首发官方原生模型 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 权重与 SoloKV 官方原生模型，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
 - **[2026-12] 论文与通用库发布 · DELOS & SoloKV v0.2**：公开 DELOS 论文预印本，开源 `solokv fit` 冻结主干离线提取校准管线与标准 `vllm.general_plugins` 自动加载运行时。
 
@@ -106,7 +107,7 @@ solokv serve /你的本地模型路径 --caches MyagentGPT/Qwen4-35B-A3B-SoloKV-
 # 提示：可随时通过 --tier fp8 | int4 | extreme | bf16 手动指定档位，或加 --dry-run 仅查看显存规划
 ```
 
-- **权重格式兼容与 Windows WSL2 内存提示**：原生兼容 Hugging Face / vLLM 的 `.safetensors` 权重（`BF16`、`FP8`、`INT8`、`AWQ`、`GPTQ`、`compressed-tensors`）；`GGUF`（`llama.cpp` / `Ollama`）与 `bitsandbytes` NF4 暂无法由 vLLM Qwen4 MoE 后端直接加载（欢迎共建 `llama.cpp` / `SGLang` 适配）。若为重度微调衍生版，可用 `solokv fit --calibrate` 约 2–5 分钟（闭式约 1–2 分钟）重新提取匹配投影。Windows WSL2 默认仅分配宿主机 50% 内存，运行 `Qwen4-35B-A3B`（尤其 12–16 GB 开启 `--offload` 时）请在 `%UserProfile%\.wslconfig` 中设置 `[wsl2]` → `memory=48GB` 后执行 `wsl --shutdown`。
+- **权重格式兼容与原生 `llama.cpp / GGUF`**：`solokv serve` 原生兼容 Hugging Face / vLLM 的 `.safetensors` 权重（`BF16`、`FP8`、`INT8`、`AWQ`、`GPTQ`、`compressed-tensors`）以及显存 + 系统内存混合卸载（`--offload`）；**`GGUF` / `llama.cpp`**（含 Windows CUDA 与 `< 8 GB` 显存 + 系统内存混合卸载）请使用 [`integrations/llama.cpp/`](integrations/llama.cpp/README.md)，支持零参数内嵌 `.gguf` 直接启动或通过 `--solokv-caches solokv_int4.gguf` 外挂至任意本地 `.gguf`（配合 `solokv export-gguf` / `solokv embed-gguf`）。若为重度微调衍生版，可用 `solokv fit --calibrate` 约 2–5 分钟（闭式约 1–2 分钟）重新提取匹配投影。Windows WSL2 默认仅分配宿主机 50% 内存，运行 `Qwen4-35B-A3B`（尤其 12–16 GB 开启 `--offload` 时）请在 `%UserProfile%\.wslconfig` 中设置 `[wsl2]` → `memory=48GB` 后执行 `wsl --shutdown`。
 - **前缀缓存默认开启**：全档位默认启用自动前缀缓存，命中率与原版模型一致；在 32 GB 单卡同时轮询 8 × 48K 多路编程会话时，回访命中率达 **99.3%**，响应延迟由 5.62 秒降至 0.22 秒。
 - **原生 `--mtp` 使用建议**：多 Token 投机解码在 1–8 路交互对话与编程 Agent 场景下可提速 40%–85%（约增加 2.1 GiB 草稿层显存；32 GB+ 显卡推荐开启，在 24 GB 紧张显存或 `--offload` 模式下 `solokv serve` 会自动关闭以防 OOM）。
 
@@ -129,19 +130,23 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 
 ---
 
-## 首发旗舰适配 · Qwen4-35B-A3B
+## 官方成品模型仓库
 
-在 Qwen4-35B-A3B 上，SoloKV 将全部 10 层注意力 KV 缓存归并进唯一一份共享 KV 缓存槽。独立共享权重与 SoloKV 官方原生模型均已同步托管至魔搭社区与 Hugging Face。
+SoloKV 将 `Qwen4-35B-A3B` 的全部 10 层注意力与 `Qwen3.8-Flash-Next`（`125B-A5B`）的全部 12 层注意力归并进唯一一份共享 KV 缓存槽。独立共享投影权重与 SoloKV 官方原生模型均已同步托管至魔搭社区与 Hugging Face。
 
 | 仓库名称 | 主干权重 | 下载体积 | 推荐部署环境 | 默认档位 | 仓库地址 |
 | :--- | :--- | :---: | :--- | :---: | :---: |
-| **`Qwen4-35B-A3B-SoloKV-Caches`** | 任意同源 Qwen4-35B-A3B | 226 MB（单档 ~65 MB） | 免重下直接加载至本地 BF16、FP8、INT8、4-bit 或带 KV 量化权重 | 10× / 20× | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) |
+| **`Qwen4-35B-A3B-SoloKV-Caches`** | 任意同源 Qwen4-35B-A3B | 单档 ~65 MB（.safetensors + .gguf） | 免重下挂载至本地 BF16、FP8、INT8、4-bit、带 KV 量化或 GGUF 权重 | 10× / 20× | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-Caches) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) |
 | **`Qwen4-35B-A3B-SoloKV-INT4`** | Qwen4-35B-A3B 4-bit AWQ | 35.3 GiB | 24–32 GB 单张消费级显卡（或 12–16 GB 显卡 + >=48 GB 内存混合卸载） | 20× INT4 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-INT4) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-INT4) |
 | **`Qwen4-35B-A3B-SoloKV-FP8`** | `Qwen/Qwen4-35B-A3B-FP8` | 56.3 GiB | 36–48 GB+ 内存卸载 PLE，或 80 GB+ 全显存运行 | 10× FP8 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-FP8) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-FP8) |
 | **`Qwen4-35B-A3B-SoloKV-BF16`** | `Qwen/Qwen4-35B-A3B` | 106.1 GiB | 80 GB+ 单卡工作站与服务器 | 10× FP8 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-BF16) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-BF16) |
+| **`Qwen4-35B-A3B-SoloKV-GGUF`** | `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M` | 32.8 GiB | `llama.cpp` CUDA · `-ncmoe 40` 可在 **`< 8 GB` 显存内跑满 `256K`**，或 24 GB+ 全卡运行 | 20× INT4（内嵌） | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen4-35B-A3B-SoloKV-GGUF) · [HF](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-GGUF) |
+| **`Qwen3.8-Flash-Next-SoloKV-Caches`** | 任意同源 `Qwen3.8-Flash-Next`（125B-A5B） | 单档 ~81 MB（.safetensors + .gguf） | 免重下挂载至本地 FP8 / BF16 / GGUF（12 层全局注意力合并为 1 槽） | 12× / 24× | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-Caches) · [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-Caches) |
+| **`Qwen3.8-Flash-Next-SoloKV-GGUF`** | `unsloth/Qwen3.8-Flash-Next-GGUF` `UD-IQ4_XS` | 87.3 GiB | `llama.cpp` CUDA · `256K` KV `6,168 MiB → 313.2 MiB`（`19.7×`），零参数直启 | 24× INT4（内嵌） | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-GGUF) · [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-GGUF) |
+| **`Qwen3.8-Flash-Next-SoloKV-FP8`** | `Qwen/Qwen3.8-Flash-Next-FP8` | 172.8 GiB | `vLLM 0.36+` · 大显存环境（内存卸载 PLE），或显卡 + 系统内存混合卸载（`--offload`） | 12× FP8 | [魔搭](https://modelscope.cn/models/MyagentGPT/Qwen3.8-Flash-Next-SoloKV-FP8) · [HF](https://huggingface.co/solokv/Qwen3.8-Flash-Next-SoloKV-FP8) |
 
 - **原位加载共享权重（`SoloKV-Caches`）**：未经重度微调的同源量化模型共享一致的注意力激活子空间。SoloKV 在 `qkv_proj` 输出后直接接管并替换逐层 KV 缓冲池，无论是 BF16、FP8、INT8、AWQ / GPTQ 4-bit 还是自带 KV 量化的本地模型均可直接叠加生效，不修改原目录任何文件。
-- **SoloKV 官方原生模型（`SoloKV-INT4`、`FP8`、`BF16`）**：推荐首次下载时直接选用，内置调校好的四档 `solokv_caches/` 单槽共享结构，一行命令开箱即达最佳精度与吞吐（上游模型致谢详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+- **SoloKV 官方原生模型（`SoloKV-INT4`、`FP8`、`BF16`、`GGUF`）**：推荐首次下载时直接选用，内置调校好的单槽共享投影结构，一行命令开箱即达最佳精度与吞吐（上游模型致谢详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
 
 ---
 
@@ -195,7 +200,8 @@ solokv fit /path/to/your-model -o ./solokv_caches --calibrate --export-extreme
 SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，第三方 C++/CUDA 引擎可直接接入同一套预校准投影权重：
 
 ### 官方原生运行时
-- **vLLM 0.36+（`vllm.general_plugins`）**：零源码侵入分页双路径预填充、矩阵吸收解码、自动前缀缓存与原生 MTP（支持 `RTX 30 / 40 / 50`、`A100`、`L4`、`H100` 及 Blackwell）。
+- **vLLM 0.36+（`vllm.general_plugins`）**：零源码侵入分页双路径预填充、矩阵吸收解码、自动前缀缓存、显存与内存混合卸载规划及原生 MTP（支持 `RTX 30 / 40 / 50`、`A100`、`L4`、`H100` 及 Blackwell）。
+- **`llama.cpp` / GGUF（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)）**：原生 C++/CUDA 单槽共享缓存，支持零参数内嵌 `.gguf`、`--solokv-caches` 外挂（`solokv export-gguf` / `solokv embed-gguf`）、`< 8 GB` 显存 `-ncmoe` 混合卸载跑满 `256K` 及 `SOLOKV_DISABLE=1` 即时基线切换。
 - **PyTorch & Triton（`SoloKVEngine` / `solokv fit`）**：跨架构参考推理运行时与冻结主干离线提取校准管线。
 
 ### 社区第三方引擎移植与硬件实测
@@ -215,12 +221,12 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 
 | 架构类型 | 代表模型家族 | 离线单槽提取（`solokv fit`） | 推理运行时支持 |
 | :--- | :--- | :---: | :---: |
-| **混合交替注意力 · 首发旗舰** | Qwen4-35B-A3B | 已发布官方四档预校准权重 | vLLM 0.36+ 分页双路径 + MTP |
+| **混合交替注意力 · 官方成品发布** | Qwen4-35B-A3B、Qwen3.8-Flash-Next（125B-A5B） | 已发布官方四档预校准权重 | vLLM 0.36+ 分页双路径 + MTP · 原生 `llama.cpp / GGUF` |
 | **混合线性与分组注意力家族** | Qwen4 系列、Qwen3-Next、Kimi Linear、MiniMax、Nemotron-H、Jamba | 已支持（`--calibrate`） | PyTorch / Triton `SoloKVEngine` · 欢迎共建 vLLM 适配 |
 | **稀疏与潜空间混合注意力** | GLM-5 系列、DeepSeek 系列 | 开放潜空间子空间接口 PR | 欢迎社区共建算子接入 |
 | **标准深层全注意力模型** | Llama、Mistral、Gemma、Qwen3 稠密系列 | 已支持（可扩展多槽分组共享） | PyTorch / Triton `SoloKVEngine` |
 
-更多主流开源模型的 SoloKV 官方原生版本正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 共享权重适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp 的分页与多卡并行后端集成。
+更多主流开源模型的 SoloKV 官方原生版本正在持续推进中，欢迎社区通过 Pull Request 或 Issue 贡献新模型的 `.safetensors` 共享权重适配、潜空间与多槽分组扩展，以及面向 vLLM、SGLang、llama.cpp、Strata、MLX 等引擎的后端集成。面向开发者与 AI 编程助手（Claude Code / Cursor / Codex）的跨架构、跨引擎通用移植规范与黄金对拍脚本详见 [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md)、[`AGENTS.md`](AGENTS.md) 与 [`scripts/verify_reference.py`](scripts/verify_reference.py)。
 
 如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。如果愿意支持项目持续推进更多模型架构校准与开源算力开销，也欢迎通过 [爱发电（1024M）](https://ifdian.net/a/1024M) 赞助支持。
 
