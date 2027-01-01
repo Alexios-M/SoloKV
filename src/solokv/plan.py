@@ -90,6 +90,7 @@ class Hardware:
     gpu_name: str = ""
     gpu_real_total_gib: float | None = None
     vram_cap_gib: float | None = None
+    unified_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.gpu_real_total_gib is None:
@@ -182,6 +183,24 @@ def _is_wsl() -> bool:
         return False
 
 
+# Keep the launcher free of CUDA contexts and avoid importing torch during
+# preflight. The driver releases the primary context on child process exit.
+_CUDA_MEMORY_PROBE = """
+import ctypes as c
+cuda = c.CDLL("libcuda.so.1")
+ctx = c.c_void_p()
+free, total = c.c_size_t(), c.c_size_t()
+def check(status):
+    if status:
+        raise SystemExit(1)
+check(cuda.cuInit(0))
+check(cuda.cuDevicePrimaryCtxRetain(c.byref(ctx), 0))
+check(cuda.cuCtxSetCurrent(ctx))
+check(cuda.cuMemGetInfo_v2(c.byref(free), c.byref(total)))
+print(free.value, total.value)
+"""
+
+
 def _query_nvidia_smi() -> tuple[float | None, float | None, str]:
     exe = shutil.which("nvidia-smi")
     if exe is None and Path("/usr/lib/wsl/lib/nvidia-smi").exists():
@@ -199,6 +218,18 @@ def _query_nvidia_smi() -> tuple[float | None, float | None, str]:
         return None, None, ""
     first = r.stdout.strip().splitlines()[0]
     parts = [p.strip() for p in first.split(",")]
+    if len(parts) == 3 and parts[2] == "NVIDIA GB10" and parts[0] in ("[N/A]", "N/A"):
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", _CUDA_MEMORY_PROBE],
+                capture_output=True, text=True, timeout=3, check=True,
+            )
+            free, total = map(int, result.stdout.split())
+            if 0 <= free <= total and total > 0:
+                return free / GiB, total / GiB, parts[2]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return None, None, parts[2]
     try:
         free_mib, total_mib = float(parts[0]), float(parts[1])
     except (IndexError, ValueError):
@@ -241,17 +272,21 @@ def probe_hardware() -> Hardware:
     free, real_total, name = _query_nvidia_smi()
     vcap = _env_float("SOLOKV_VRAM_CAP_GIB")
     total = real_total
-    if vcap is not None:
+    if vcap is not None and (real_total is not None or name != "NVIDIA GB10"):
         total = vcap if real_total is None else min(real_total, vcap)
         free = vcap if free is None else min(free, vcap)
     ram = _query_ram_avail_gib()
     rcap = _env_float("SOLOKV_RAM_CAP_GIB")
     if rcap is not None:
         ram = rcap if ram is None else min(ram, rcap)
+    unified = name == "NVIDIA GB10"
+    if unified and ram is not None and free is not None:
+        free = min(free, ram)
     return Hardware(
         gpu_free_gib=free, gpu_total_gib=total, ram_avail_gib=ram,
         is_wsl=_is_wsl(), is_windows=(sys.platform == "win32"), gpu_name=name,
         gpu_real_total_gib=real_total, vram_cap_gib=vcap,
+        unified_memory=unified,
     )
 
 
@@ -492,7 +527,9 @@ def _refusal(hw: Hardware, info: ModelInfo, need_vram: float, need_ram: float, r
     measured = {"gpu_free_gib": hw.gpu_free_gib, "gpu_total_gib": hw.gpu_total_gib, "ram_avail_gib": hw.ram_avail_gib}
     required = {"vram_gib": round(need_vram, 2), "ram_gib": round(need_ram, 2)}
     fmt = lambda v: "n/a" if v is None else f"{v:.2f} GiB"  # noqa: E731
-    if hw.gpu_total_gib is not None and 23.0 <= hw.gpu_total_gib <= 25.0:
+    if hw.unified_memory:
+        fix_line = "  Fixes: free shared system memory or use a smaller model. CPU offload uses the same pool."
+    elif hw.gpu_total_gib is not None and 23.0 <= hw.gpu_total_gib <= 25.0:
         fix_line = (
             "  Fixes: on a 24 GB GPU with display/driver overhead, pass `--offload` to spill ~1.5-2.5 GiB of weights "
             "to host RAM, free background GPU processes, or use a 32 GB+ GPU for full-VRAM 256K."
@@ -569,10 +606,16 @@ def plan_serve(
     }
 
     if hw.gpu_free_gib is None or hw.gpu_total_gib is None:
+        if hw.unified_memory:
+            raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib,
+                           "GB10 detected but the CUDA driver memory query failed.", False)
         raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib, "no NVIDIA GPU detected (`nvidia-smi` failed).", False)
 
     real_total = hw.gpu_real_total_gib or hw.gpu_total_gib
-    util = compute_util(hw.gpu_free_gib, hw.gpu_total_gib, real_total_gib=real_total, vram_cap_gib=hw.vram_cap_gib)
+    free = hw.gpu_free_gib
+    if hw.unified_memory:
+        free = max(0.0, free - info.cpu_weight_gib - RAM_MARGIN_GIB)
+    util = compute_util(free, hw.gpu_total_gib, real_total_gib=real_total, vram_cap_gib=hw.vram_cap_gib)
     budget = util * real_total
     if hw.vram_cap_gib is not None:
         budget = min(budget, hw.vram_cap_gib)
@@ -664,6 +707,9 @@ def plan_serve(
 
     offload_len = forced_len or MIN_AUTO_LEN
     kv_min = KV_FACTOR * row * FIT_MARGIN * offload_len / GiB
+    if hw.unified_memory:
+        raise _refusal(hw, info, per_gpu_w + kv_min, need_ram,
+                       "weights and KV cache exceed the unified memory budget.", False)
     offload_ok = allow_offload or cpu_offload_gib is not None or os.environ.get("SOLOKV_AUTO_OFFLOAD") == "1"
     if cpu_offload_gib is not None:
         offload = float(cpu_offload_gib)
