@@ -108,3 +108,36 @@ Evaluated end-to-end on `NVIDIA A100-SXM4-40GB` using SoloKV's native `ggml` / `
 | Official 12-Layer KV | 1× | 2.9330 | 52/60 (86.7%) | 61/64 (95.3%) | 5/5 (100%) | 6,168.0 MiB |
 | `SoloKV-FP8` (`Q8_0` slot) | 12× | **3.0688** | **54/60 (90.0%)** | **61/64 (95.3%)** | **10/10 (100%)** | **591.3 MiB (10.4×)** |
 | `SoloKV-INT4` (`Q4_0` slot) | 24× | **3.0859** | **56/60 (93.3%)** | **62/64 (96.9%)** | **10/10 (100%)** | **313.2 MiB (19.7×)** |
+
+---
+
+## 6. v0.4 Operator Hot-Path Speedups
+
+SoloKV v0.4 introduces three mathematically lossless ($A(BC) = (AB)C$, cosine similarity `>= 0.999996` against dense/unabsorbed baselines) operator optimizations across `llama.cpp`, `vLLM`, and the Triton/PyTorch runtime:
+
+### 6.1 Native `llama.cpp` / GGML Matrix-Absorbed Decode & Zero-Overhead Cold Prefill
+
+Measured on `Qwen4-35B-A3B` exact QSA attention dimensions (`H=16, G=2, hd=256, d_rot=64, d_nope=192, d_abs=1024, top_k=4096`) comparing `SOLOKV_DISABLE=1` native multi-layer KV against SoloKV embedded GGUF (`Path A` cold-prefill native FlashAttention when `!has_hist`, pre-packed single-GEMM `e_kv_abs` / `d_knope_v`, and `Path C` DELOS matrix-absorbed latent decode for `S <= 16` across CUDA, Vulkan, Metal, ROCm/HIP, SYCL, and CPU):
+
+| Execution Stage | Native Multi-Layer KV (`SOLOKV_DISABLE=1`) | SoloKV v0.4 Shared Single-Slot | Relative Speed / Overhead |
+| :--- | :---: | :---: | :---: |
+| **Single-Ubatch Cold Prefill (`4,096` tok)** | 1,713.0 ms (2,391 tok/s) | **1,732.2 ms (2,365 tok/s)** | **98.9% of native (`+1.1%` encode overhead)** |
+| **Matrix-Absorbed `S=1` Decode (`top_k=4096`)** | 9.923 ms/tok (100.8 tok/s) | **10.022 ms/tok (99.8 tok/s)** | **99.0% of native (`256×` fewer projection FLOPs)** |
+| **Runtime Compute Scratch Buffer** | 676.00 MiB | **676.00 MiB** | **0.00 MiB extra runtime scratch** |
+
+> *Note on multi-ubatch ultra-long cold prefill in `llama.cpp`*: `Path A` zero-overhead bypass applies to the initial history-free ubatch (`!has_hist`); for 64K–256K cold prompts exceeding `-ub`, raising `-b 4096 -ub 4096` minimizes subsequent `Path B` single-GEMM continuation reconstructions.
+
+### 6.2 `vLLM` Sparse Union Gather Continuation Prefill (Blackwell `sm_120`)
+
+Measured across 10 QSA layers (`H=16, G=2, hd=256`, `SoloKV-INT4` 20× tier, new query chunk `ql = 128` tokens, unique active QSA union `u_len = 6,144` tokens) on an NVIDIA Blackwell (`sm_120`) GPU:
+
+| Cached History Length `pl` | v0.3 Dense Window Sweep (10 Layers) | v0.4 Sparse Union Gather (10 Layers) | Measured Speedup |
+| :--- | :---: | :---: | :---: |
+| **64K (`65,536` tok)** | 71.20 ms | **13.82 ms** | **5.15×** |
+| **128K (`131,072` tok)** | 141.33 ms | **13.71 ms** | **10.31×** |
+| **256K (`262,144` tok)** | 276.43 ms | **13.60 ms** | **20.33× ($O(1)$ in `pl`)** |
+
+### 6.3 Wave-Aligned Split-KV FlashDecode & Windowed `SoloKVEngine` Prefill (Blackwell `sm_120`)
+
+- **Fused Split-KV Online-Softmax FlashDecode (`kernels.py`, dense full-history `T = 262,144`, `B=1`)**: Eliminates the `[B, H, max_t]` `s_buf` score tensor (`536 MB → 0 B` at `B=64, 256K`), keeping block probabilities in registers with L2 residency hints and accelerating `SoloKV-Extreme (40×)` dense `256K` decode by **`1.55×–1.63×`** (`1.885 → 1.218 ms/layer`, `198.4 GB/s` payload bandwidth) and `SoloKV-INT4 (20×)` by **`1.24×–1.33×`** (`2.761 → 2.219 ms/layer`, `187.4 GB/s`), reaching **`333.5 GB/s`** on `SoloKV-BF16`.
+- **Tensor-Core Windowed Continuation Prefill (`engine.py`, `S = 512`, `SoloKV-INT4`)**: Cuts `64K` continuation latency by **`2.75×`** (`214.5 → 78.0 ms`) while bounding peak VRAM strictly to $O(1)$ (`6,280 MB → 894.5 MB`, **`7.0×` lower**), enabling `128K` (`154.4 ms`) and `256K` (`307.1 ms`) continuation prefill inside a constant `894.5 MB` peak workspace.

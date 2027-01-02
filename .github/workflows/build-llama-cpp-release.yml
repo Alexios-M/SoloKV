@@ -1,4 +1,4 @@
-name: Build Prebuilt SoloKV llama.cpp CUDA Binaries
+name: Build Prebuilt SoloKV llama.cpp CUDA & Vulkan Binaries
 
 on:
   workflow_dispatch:
@@ -11,6 +11,7 @@ permissions:
 
 env:
   LLAMA_CPP_COMMIT: "43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100"
+  VULKAN_VERSION: "1.4.357.0"
 
 jobs:
   build-linux-cuda:
@@ -52,7 +53,7 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_CUDA_NCCL=OFF \
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 \
-            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="70-virtual;75-real;80-real;86-real;89-real;90-virtual;120-real" \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build llama-build --target llama-server llama-cli llama-perplexity -j "$(nproc)"
@@ -66,7 +67,7 @@ jobs:
           cp integrations/llama.cpp/README.md LICENSE NOTICE dist/solokv-llama-cpp-linux-x64-cuda12/
           tar -C dist -czf solokv-llama-cpp-linux-x64-cuda12.tar.gz solokv-llama-cpp-linux-x64-cuda12
 
-      - name: Upload Linux artifact
+      - name: Upload Linux CUDA artifact
         uses: actions/upload-artifact@v4
         with:
           name: solokv-llama-cpp-linux-x64-cuda12
@@ -131,7 +132,7 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DGGML_CUDA=ON ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
-            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;120" ^
+            -DCMAKE_CUDA_ARCHITECTURES="70-virtual;75-real;80-real;86-real;89-real;90-virtual;120-real" ^
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_EXAMPLES=OFF
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
@@ -155,15 +156,132 @@ jobs:
           Copy-Item integrations/llama.cpp/README.md, LICENSE, NOTICE $pkg/
           Compress-Archive -Path $pkg -DestinationPath solokv-llama-cpp-windows-x64-cuda12.zip -Force
 
-      - name: Upload Windows artifact
+      - name: Upload Windows CUDA artifact
         uses: actions/upload-artifact@v4
         with:
           name: solokv-llama-cpp-windows-x64-cuda12
           path: solokv-llama-cpp-windows-x64-cuda12.zip
 
+  build-linux-vulkan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build tools & Vulkan development packages
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git build-essential cmake ninja-build python3 \
+            libvulkan-dev libvulkan1 libssl-dev ca-certificates
+
+      - name: Checkout SoloKV
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned llama.cpp and apply SoloKV patch
+        shell: bash
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama-src
+          cd llama-src
+          git checkout "${LLAMA_CPP_COMMIT}"
+          git apply "${GITHUB_WORKSPACE}/integrations/llama.cpp/solokv-llama-cpp.patch"
+
+      - name: Build llama-server, llama-cli, llama-perplexity (Linux Vulkan)
+        shell: bash
+        run: |
+          cmake -S llama-src -B llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          cmake --build llama-build --target llama-server llama-cli llama-perplexity -j "$(nproc)"
+
+      - name: Package Linux Vulkan archive
+        shell: bash
+        run: |
+          pkg="dist/solokv-llama-cpp-linux-x64-vulkan"
+          mkdir -p "$pkg"
+          cp llama-build/bin/llama-server llama-build/bin/llama-cli llama-build/bin/llama-perplexity "$pkg/"
+          cp -a llama-build/bin/lib*.so* "$pkg/" 2>/dev/null || true
+          cp integrations/llama.cpp/README.md LICENSE NOTICE "$pkg/"
+          tar -C dist -czf solokv-llama-cpp-linux-x64-vulkan.tar.gz solokv-llama-cpp-linux-x64-vulkan
+
+      - name: Upload Linux Vulkan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solokv-llama-cpp-linux-x64-vulkan
+          path: solokv-llama-cpp-linux-x64-vulkan.tar.gz
+
+  build-windows-vulkan:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout SoloKV
+        uses: actions/checkout@v4
+
+      - name: Install LunarG Vulkan SDK & Ninja
+        shell: pwsh
+        run: |
+          choco install ninja -y
+          $vkVer = $env:VULKAN_VERSION
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          curl.exe -fsSLo $installer "https://sdk.lunarg.com/sdk/download/$vkVer/windows/vulkansdk-windows-X64-$vkVer.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download Vulkan SDK $vkVer"
+          }
+          $proc = Start-Process -FilePath $installer -ArgumentList @("--accept-licenses", "--default-answer", "--confirm-command", "install") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Vulkan SDK installer exited with code $($proc.ExitCode)"
+          }
+          $vkSdk = "C:\VulkanSDK\$vkVer"
+          if (-not (Test-Path $vkSdk)) {
+            throw "Vulkan SDK directory not found at $vkSdk"
+          }
+          "$vkSdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "VULKAN_SDK=$vkSdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Checkout pinned llama.cpp and apply SoloKV patch
+        shell: pwsh
+        run: |
+          git clone https://github.com/ggml-org/llama.cpp.git llama-src
+          Set-Location llama-src
+          git checkout $env:LLAMA_CPP_COMMIT
+          git apply "$env:GITHUB_WORKSPACE/integrations/llama.cpp/solokv-llama-cpp.patch"
+
+      - name: Build llama-server, llama-cli, llama-perplexity (Windows Vulkan)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S llama-src -B llama-build -G "Ninja Multi-Config" ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_VULKAN=ON ^
+            -DLLAMA_BUILD_TESTS=OFF ^
+            -DLLAMA_BUILD_EXAMPLES=OFF
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          if %NINJA_JOBS% GTR 3 set NINJA_JOBS=3
+          cmake --build llama-build --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-perplexity
+
+      - name: Package Windows Vulkan archive
+        shell: pwsh
+        run: |
+          $pkg = "dist/solokv-llama-cpp-windows-x64-vulkan"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item llama-build/bin/Release/llama-server.exe $pkg/
+          Copy-Item llama-build/bin/Release/llama-cli.exe $pkg/
+          Copy-Item llama-build/bin/Release/llama-perplexity.exe $pkg/
+          Copy-Item llama-build/bin/Release/*.dll $pkg/ -ErrorAction SilentlyContinue
+          Copy-Item integrations/llama.cpp/README.md, LICENSE, NOTICE $pkg/
+          Compress-Archive -Path $pkg -DestinationPath solokv-llama-cpp-windows-x64-vulkan.zip -Force
+
+      - name: Upload Windows Vulkan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solokv-llama-cpp-windows-x64-vulkan
+          path: solokv-llama-cpp-windows-x64-vulkan.zip
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux-cuda, build-windows-cuda]
+    needs: [build-linux-cuda, build-windows-cuda, build-linux-vulkan, build-windows-vulkan]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
@@ -176,7 +294,11 @@ jobs:
         shell: bash
         run: |
           cd release-assets
-          sha256sum solokv-llama-cpp-linux-x64-cuda12.tar.gz solokv-llama-cpp-windows-x64-cuda12.zip > SHA256SUMS.txt
+          sha256sum \
+            solokv-llama-cpp-linux-x64-cuda12.tar.gz \
+            solokv-llama-cpp-windows-x64-cuda12.zip \
+            solokv-llama-cpp-linux-x64-vulkan.tar.gz \
+            solokv-llama-cpp-windows-x64-vulkan.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attach prebuilt archives to GitHub Release
@@ -186,4 +308,6 @@ jobs:
           files: |
             release-assets/solokv-llama-cpp-linux-x64-cuda12.tar.gz
             release-assets/solokv-llama-cpp-windows-x64-cuda12.zip
+            release-assets/solokv-llama-cpp-linux-x64-vulkan.tar.gz
+            release-assets/solokv-llama-cpp-windows-x64-vulkan.zip
             release-assets/SHA256SUMS.txt

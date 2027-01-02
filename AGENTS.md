@@ -12,16 +12,16 @@ SoloKV stores cross-layer shared-KV subspace projections inside standard public 
 | :--- | :--- |
 | `src/solokv/codec.py` | `SoloKVCodec`: closed-form sensitivity-weighted SVD, offline Hadamard low-bit folding, and `solokv_v2` `.safetensors` serialization. |
 | `src/solokv/calibrate.py` | Frozen-backbone WSD distillation (`e2e_kl` and `layerwise`) over `(E, D, far_k_log_scale)`. |
-| `src/solokv/kernels.py` | Pack/unpack codecs (`bf16`, bit-exact software/hardware `fp8_e4m3`, `int4_g64`), partial/full RoPE helpers, and split-KV decode kernels. |
+| `src/solokv/kernels.py` | Pack/unpack codecs (`bf16`, bit-exact software/hardware `fp8_e4m3`, `int4_g64`), partial/full RoPE helpers, and wave-aligned Split-KV Online-Softmax FlashDecode kernels (zero `[B, H, max_t]` score buffer). |
 | `src/solokv/backbone.py` | Architecture inspection (`full_attn_idxs`, partial vs. full RoPE, `QK-Norm`, hybrid linear/recurrent & MoE layer isolation). |
-| `src/solokv/engine.py` | Reference PyTorch/Triton runtime (`SoloKVSlotBuffer`, `SoloKVEngine`) covering chunked prefill and matrix-absorbed decode. |
-| `src/solokv/vllm_plugin.py` | Zero-patch `vLLM >= 0.36` paged backend (`SoloKVPagedLayout`, dual-path Flash-QSA prefill, matrix-absorbed decode, prefix caching, MTP). |
-| `src/solokv/gguf_export.py` | Pure-Python `.safetensors` -> `.gguf` v3 sidecar exporter (`export-gguf`) and zero-flag shard-1 embedder (`embed-gguf`). |
-| `src/solokv/plan.py` & `cli.py` | Hardware VRAM/RAM hybrid offload planner (`solokv serve`) and CLI entrypoints (`serve`, `fit`, `export-gguf`, `embed-gguf`). |
-| `integrations/llama.cpp/` | Reference C++/CUDA `ggml` integration (`src/solokv-delos.{h,cpp}` and unified patch). |
+| `src/solokv/engine.py` | Reference PyTorch/Triton runtime (`SoloKVSlotBuffer`, `SoloKVEngine`) covering Tensor-Core windowed continuation prefill ($O(1)$ peak VRAM) and matrix-absorbed decode. |
+| `src/solokv/vllm_plugin.py` | Zero-patch `vLLM >= 0.36` paged backend (`SoloKVPagedLayout`, dual-path Flash-QSA prefill, Sparse Union Gather continuation prefill, matrix-absorbed decode, prefix caching, MTP). |
+| `src/solokv/gguf_export.py` | Torch-free pure-NumPy `.safetensors` -> `.gguf` v3 sidecar exporter (`export-gguf`) and zero-flag shard-1 embedder (`embed-gguf`). |
+| `src/solokv/plan.py` & `cli.py` | Hardware VRAM/RAM/UMA hybrid offload planner (`solokv serve`) and CLI entrypoints (`serve`, `fit`, `export-gguf`, `embed-gguf`). |
+| `integrations/llama.cpp/` | Native C++ / CUDA 12.8 & Cross-Vendor Vulkan `ggml` integration (`src/solokv-delos.{h,cpp}` and unified patch: cold-prefill bypass, single-GEMM fusion, matrix-absorbed decode `S <= 16`). |
 | `docs/PORTING_GUIDE.md` | Universal 6-stage specification for adapting new model architectures and porting SoloKV into external inference engines. |
 | `scripts/verify_reference.py` | Deterministic golden test-vector generator and numerical parity verifier across partial/full RoPE, quantization tiers, and execution paths. |
-| `tests/test_solokv_e2e.py` | Full end-to-end regression suite (9 test stages). |
+| `tests/test_solokv_e2e.py` | Full end-to-end regression suite (10 test stages). |
 
 ---
 
@@ -39,7 +39,7 @@ python scripts/verify_reference.py --out-dir ./tmp_solokv_ref
 # 3. Validate an external engine's dumped tensors (.npz) against the golden reference directory:
 python scripts/verify_reference.py --ref ./tmp_solokv_ref --check ./my_engine_dump.npz
 
-# 4. Run the full 9-stage SoloKV end-to-end regression test suite:
+# 4. Run the full 10-stage SoloKV end-to-end regression test suite:
 python tests/test_solokv_e2e.py
 ```
 

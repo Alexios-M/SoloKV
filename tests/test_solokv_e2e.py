@@ -606,7 +606,7 @@ def run_all_tests() -> None:
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     dt = torch.bfloat16 if dev == "cuda" else torch.float32
     print(
-        f"[TEST 1/8] Auditing Qwen4Moe (`indexed_attention` + stateful `GatedDeltaNet` + stateful `PLE` + `QSA` + `output_gate_type=silu`) on {dev} ({dt})...",
+        f"[TEST 1/10] Auditing Qwen4Moe (`indexed_attention` + stateful `GatedDeltaNet` + stateful `PLE` + `QSA` + `output_gate_type=silu`) on {dev} ({dt})...",
         flush=True,
     )
     mock_lm = _MockQwen4ForConditionalGeneration().to(device=dev, dtype=dt).eval()
@@ -618,7 +618,7 @@ def run_all_tests() -> None:
     print("  -> Qwen4Moe Backbone summary & gate isolation OK:", summary, flush=True)
 
     print(
-        "[TEST 2/8] Regression Test: Official S=1 Decode Logits vs SoloKV BF16 S=1 Decode Logits (Top-1 >= 99%)...",
+        "[TEST 2/10] Regression Test: Official S=1 Decode Logits vs SoloKV BF16 S=1 Decode Logits (Top-1 >= 99%)...",
         flush=True,
     )
     # Full rank for 4 layers x (G=2, hd=128, d_rot=32, d_nope=96):
@@ -652,7 +652,7 @@ def run_all_tests() -> None:
     assert fid_bf16_reg["mean_kld_nats"] < 1e-3, f"S=1 decode KLD too high: {fid_bf16_reg['mean_kld_nats']}"
 
     print(
-        "[TEST 3/8] Regression Test: Multi-Chunk Prefill (`S > prefill_chunk_size`) + S=1 Decode Parity (Top-1 >= 99%)...",
+        "[TEST 3/10] Regression Test: Multi-Chunk Prefill (`S > prefill_chunk_size`) + S=1 Decode Parity (Top-1 >= 99%)...",
         flush=True,
     )
     eng_chunk = SoloKVEngine(backbone=bb, codec=codec_ref, tier="bf16", max_seq_len=128)
@@ -700,7 +700,7 @@ def run_all_tests() -> None:
     assert bb.gate_act_type == "sigmoid", f"Expected full-attn gate_act_type='sigmoid', got {bb.gate_act_type!r}"
 
     print(
-        "[TEST 4/8] Fitting compressed SoloKV codec + WSD Calibration + Idempotent Hadamard Export (BF16 / FP8 / INT4 / Extreme)...",
+        "[TEST 4/10] Fitting compressed SoloKV codec + WSD Calibration + Idempotent Hadamard Export (BF16 / FP8 / INT4 / Extreme)...",
         flush=True,
     )
     cal_seqs = torch.randint(10, 240, (12, 48), device=dev, dtype=torch.long)
@@ -735,7 +735,7 @@ def run_all_tests() -> None:
             flush=True,
         )
 
-        print("[TEST 5/8] Verifying SoloKVEngine prefill + decode across heterogeneous BF16, FP8, INT4, Extreme...", flush=True)
+        print("[TEST 5/10] Verifying SoloKVEngine prefill + decode across heterogeneous BF16, FP8, INT4, Extreme...", flush=True)
         tok = _SimpleMockTokenizer()
         for tier in ("bf16", "fp8", "int4", "extreme"):
             c_loaded = SoloKVCodec.from_safetensors(td_p / f"solokv_{tier}.safetensors")
@@ -772,7 +772,7 @@ def run_all_tests() -> None:
                 eng_chk.unmount()
         print("  -> Stepwise NLL/logit finiteness check across all 4 tiers OK.", flush=True)
 
-        print("[TEST 6/8] Verifying sanitized model ids, dynamic version, header-only `solokv_v2` discovery & fingerprint guard...", flush=True)
+        print("[TEST 6/10] Verifying sanitized model ids, dynamic version, header-only `solokv_v2` discovery & fingerprint guard...", flush=True)
         import inspect
         import os
         import shutil
@@ -935,7 +935,7 @@ def run_all_tests() -> None:
         assert vp.activate_from_env is vp.register
         print("  -> Sanitized ids, header-only discovery, fingerprint bypass, SOLOKV_TIER/SOLOKV_CACHES/hf_overrides ALL PASSED.", flush=True)
 
-        print("[TEST 7/8] Verifying Bit-Exact Software FP8 (sm_70..86) & Dual-Path Prefill vs Matrix-Absorbed Decode Equivalence...", flush=True)
+        print("[TEST 7/10] Verifying Bit-Exact Software FP8 (sm_70..86) & Dual-Path Prefill vs Matrix-Absorbed Decode Equivalence...", flush=True)
         from solokv.kernels import apply_partial_rope_hf, f32_to_fp8e4m3_u8_torch, fp8e4m3_u8_to_f32_torch
         from solokv.vllm_plugin import SoloKVPagedLayout
 
@@ -1074,7 +1074,7 @@ def run_all_tests() -> None:
             flush=True,
         )
 
-    print("[TEST 8/8] Verifying planner ladder (48/32/24/16/12 GB), RAM guard fast refusal, CLI resolution & Windows forwarding...", flush=True)
+    print("[TEST 8/10] Verifying planner ladder (48/32/24/16/12 GB), RAM guard fast refusal, CLI resolution & Windows forwarding...", flush=True)
     import contextlib
     import importlib.util
     import io
@@ -1328,7 +1328,7 @@ def run_all_tests() -> None:
     )
 
     # 9. GGUF export/embed (incl. split.tensors.count), Qwen3.8-Flash-Next TP planner & v0.3 CLI aliases
-    print("[TEST 9/9] Verifying GGUF export/embed round-trip, Qwen3.8-Flash-Next TP planner & v0.3 CLI aliases...", flush=True)
+    print("[TEST 9/10] Verifying GGUF export/embed round-trip, Qwen3.8-Flash-Next TP planner & v0.3 CLI aliases...", flush=True)
     import numpy as np
     from solokv import embed_solokv_into_gguf, export_safetensors_to_gguf
     from solokv.cli import _extract_tp_size, build_parser as _bp9, resolve_model_ref as _rmr9
@@ -1437,7 +1437,53 @@ def run_all_tests() -> None:
         assert "unified system memory" in str(exc_uma)
     print("  -> GGUF export/embed (incl. zero-torch & re-embed), UMA GB10 planner, Qwen3.8-Flash-Next TP planner & CLI aliases ALL PASSED.", flush=True)
 
-    print("\n[ALL 9/9 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
+    print("[TEST 10/10] Verifying v0.4.0 Split-KV zero-s_buf scratch, multi-window continuation prefill parity & Vulkan CI packaging...", flush=True)
+    import solokv as _skv10
+    from solokv.kernels import allocate_splitkv_scratch as _alloc_skv10
+    assert _skv10.__version__ == "0.4.0", f"Expected 0.4.0, got {_skv10.__version__}"
+    scr10 = _alloc_skv10(
+        B=4, H=16, G=2, d_rot=32, d_abs=256, max_t=65536,
+        quant_abs="int4_g64", device=torch.device("cpu"), compute_dtype=torch.bfloat16,
+    )
+    assert scr10.s_buf.numel() == 1, f"Expected O(1) s_buf placeholder, got {scr10.s_buf.shape}"
+    assert scr10.part_m is not None and scr10.part_l is not None
+
+    # Verify _chunked_slot_prefill_attn exact parity across multi-chunk continuation boundaries
+    eng10 = SoloKVEngine(backbone=bb, codec=codec_ref, tier="bf16", max_seq_len=128)
+    try:
+        ids10 = torch.randint(10, 240, (1, 32), device=dev, dtype=torch.long)
+        with torch.no_grad():
+            slot10_a = eng10.create_slot(batch_size=1, max_seq_len=128)
+            eng10._active_slot = slot10_a
+            lin10_a = eng10._make_hybrid_cache()
+            for c0, c1 in ((0, 20), (20, 32)):
+                p10 = torch.arange(c0, c1, dtype=torch.long, device=dev).unsqueeze(0)
+                cp10 = torch.arange(c0, c1, dtype=torch.long, device=dev)
+                out_cont, lin10_a = eng10.forward_core(ids10[:, c0:c1], lin_cache=lin10_a, position_ids=p10, cache_position=cp10)
+
+            slot10_b = eng10.create_slot(batch_size=1, max_seq_len=128)
+            eng10._active_slot = slot10_b
+            lin10_b = eng10._make_hybrid_cache()
+            p10_f = torch.arange(0, 32, dtype=torch.long, device=dev).unsqueeze(0)
+            cp10_f = torch.arange(0, 32, dtype=torch.long, device=dev)
+            out_full, _ = eng10.forward_core(ids10, lin_cache=lin10_b, position_ids=p10_f, cache_position=cp10_f)
+        h_cont = out_cont.last_hidden_state if hasattr(out_cont, "last_hidden_state") else out_cont
+        h_full = out_full.last_hidden_state if hasattr(out_full, "last_hidden_state") else out_full
+        cos10 = float(
+            torch.nn.functional.cosine_similarity(
+                h_cont[:, -1, :].float(), h_full[:, -1, :].float(), dim=-1
+            ).item()
+        )
+        assert cos10 > 0.9999, f"Windowed continuation prefill drifted from single-pass: cos={cos10}"
+    finally:
+        eng10.unmount()
+
+    wf_yml = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "build-llama-cpp-release.yml").read_text(encoding="utf-8")
+    assert "build-linux-vulkan:" in wf_yml and "build-windows-vulkan:" in wf_yml
+    assert "vulkan-1.dll" not in wf_yml and "libvulkan.so.1" not in wf_yml
+    print(f"  -> v0.4.0 version, zero-s_buf scratch, continuation prefill parity (cos={cos10:.6f}) & Vulkan CI checks ALL PASSED.", flush=True)
+
+    print("\n[ALL 10/10 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
 
 
 if __name__ == "__main__":

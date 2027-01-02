@@ -5,6 +5,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "llama-arch.h"
 #include "llama-hparams.h"
 
 #include <array>
@@ -14,9 +15,13 @@
 
 struct llama_model;
 class llama_model_loader;
+class llama_kv_cache_context;
+struct llm_graph_context;
+class llm_graph_input_attn_kv;
+class llm_graph_input_solokv;
 
 struct llama_solokv_weights {
-    bool enabled = false;
+    bool enabled       = false;
     bool from_embedded = false;
 
     std::string path;
@@ -45,9 +50,15 @@ struct llama_solokv_weights {
     std::vector<ggml_tensor *> e_v;
     std::vector<ggml_tensor *> d_v;
 
-    // Owned resources when loaded from a sidecar .gguf
+    // Pre-packed fused projections: e_kv_abs [D_kn+D_kv, d_abs], d_knope_v [d_abs, D_kn+D_kv], d_k_nope_t [d_nope, d_abs, G]
+    std::vector<ggml_tensor *> e_kv_abs;
+    std::vector<ggml_tensor *> d_knope_v;
+    std::vector<ggml_tensor *> d_k_nope_t;
+
     ggml_context *        ctx_sidecar = nullptr;
     ggml_backend_buffer_t buf_sidecar = nullptr;
+    ggml_context *        ctx_fused   = nullptr;
+    ggml_backend_buffer_t buf_fused   = nullptr;
 
     llama_solokv_weights();
     ~llama_solokv_weights();
@@ -55,7 +66,11 @@ struct llama_solokv_weights {
     llama_solokv_weights(const llama_solokv_weights &) = delete;
     llama_solokv_weights & operator=(const llama_solokv_weights &) = delete;
 
+    static bool is_arch_supported(llm_arch arch);
+    static const char * wired_archs_str();
+
     void reset();
+    void reset_fused();
     void init_layer_map(const llama_hparams & hparams);
 
     ggml_type kv_type_k() const;
@@ -63,4 +78,39 @@ struct llama_solokv_weights {
 
     bool try_load_embedded(llama_model & model, llama_model_loader & ml);
     bool try_load_sidecar(llama_model & model, const char * path_override = nullptr);
+    void finalize_fused_weights(llama_model & model);
 };
+
+struct llm_solokv_graph_state {
+    llm_graph_input_solokv * inp       = nullptr;
+    ggml_tensor *            c_rot_acc = nullptr;
+    ggml_tensor *            c_abs_acc = nullptr;
+};
+
+llm_graph_input_solokv * llm_solokv_build_inp(
+        llm_graph_context &            g,
+        llm_solokv_graph_state &       st,
+        const llama_kv_cache_context * mctx_attn);
+
+bool llm_solokv_has_hist(const llm_solokv_graph_state & st);
+
+void llm_solokv_encode_layer(
+        llm_graph_context &      g,
+        llm_solokv_graph_state & st,
+        ggml_tensor *            k_pre_rope,
+        ggml_tensor *            v_cur,
+        int                      il);
+
+ggml_tensor * llm_solokv_build_attn(
+        llm_graph_context &       g,
+        llm_solokv_graph_state &  st,
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        ggml_tensor *             kq_mask,
+        ggml_tensor *             kv_rows,
+        int64_t                   n_kv_max,
+        float                     kq_scale,
+        int                       il,
+        bool                      is_qsa);

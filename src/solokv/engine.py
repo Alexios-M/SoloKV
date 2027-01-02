@@ -26,6 +26,7 @@ from .kernels import (
     can_use_triton_decode,
     dequantize_unpack_fp8,
     dequantize_unpack_int4_g64,
+    fused_online_softmax_block,
     normalize_quant_mode,
     quant_write_row_fp8,
     quant_write_row_int4_g64,
@@ -268,78 +269,150 @@ class SoloKVEngine:
         cos_cur: torch.Tensor,
         sin_cur: torch.Tensor,
         q_chunk: int = 256,
+        h_blk: int = 4096,
     ) -> torch.Tensor:
-        """Exact continuation prefill attention (`S > 1` with `t0_p > 0`):
-        attends over sealed historical single-slot tokens `[0 : t0_p)` AND exact causal uncompressed
-        current-chunk tokens `[t0_p : t0_p + S)` in bounded query sub-blocks.
+        """Fast Tensor-Core continuation prefill attention (`S > 1` with `t0_p > 0`):
+        tiles sealed historical single-slot KV `[0 : t0_p)` in bounded `h_blk` windows using native `dt`
+        (`BF16 / FP16`) Tensor-Core `matmul`/`bmm` with exact FP32 online-softmax `(m, l, c_bar_acc)`
+        merged with causal current-chunk tokens `[t0_p : t0_p + S)` — zero `[B, H, Q_c, t0_p]` score materialization.
         """
         B, S, H, hd = q_pre.shape
         G, n_rep, d_rot, d_nope = self.bb.G, self.bb.n_rep, self.bb.d_rot, self.bb.d_nope
         dt = self.dt
+        scale = float(self.bb.scale)
 
-        if slot.quant_rope == "fp8_e4m3":
-            Cr_past = dequantize_unpack_fp8(slot.C_rope[:, :t0_p, :], slot.C_rope_scale[:, :t0_p], dtype=dt)
-        elif slot.quant_rope == "int4_g64":
-            Cr_past = dequantize_unpack_int4_g64(slot.C_rope[:, :t0_p, :], slot.C_rope_scale[:, :t0_p, :], dtype=dt)
-        else:
-            Cr_past = slot.C_rope[:, :t0_p, :].to(dt)
-
-        if slot.quant_abs == "fp8_e4m3":
-            Ca_past = dequantize_unpack_fp8(slot.C_abs[:, :t0_p, :], slot.C_abs_scale[:, :t0_p], dtype=dt)
-        elif slot.quant_abs == "int4_g64":
-            Ca_past = dequantize_unpack_int4_g64(slot.C_abs[:, :t0_p, :], slot.C_abs_scale[:, :t0_p, :], dtype=dt)
-        else:
-            Ca_past = slot.C_abs[:, :t0_p, :].to(dt)
-
-        kr_past_pre = F.linear(Cr_past, self.dk_r_full_l[pos_idx]).view(B, t0_p, G, d_rot).transpose(1, 2)
-        cos_past = slot.cos_full[:t0_p].unsqueeze(0).expand(B, -1, -1).to(dt)
-        sin_past = slot.sin_full[:t0_p].unsqueeze(0).expand(B, -1, -1).to(dt)
-        kr_past_rot = apply_partial_rope_hf(kr_past_pre, cos_past, sin_past)
-
-        q_cur_rot = apply_partial_rope_hf(q_pre.transpose(1, 2), cos_cur, sin_cur)
-        k_cur_rot = apply_partial_rope_hf(k_pre.transpose(1, 2), cos_cur, sin_cur)
-        v_cur = v_raw.transpose(1, 2)
+        q_cur_rot = apply_partial_rope_hf(q_pre.transpose(1, 2), cos_cur, sin_cur).contiguous()  # [B, H, S, hd]
+        k_cur_rot = apply_partial_rope_hf(k_pre.transpose(1, 2), cos_cur, sin_cur).contiguous()  # [B, G, S, hd]
+        v_cur = v_raw.transpose(1, 2).contiguous()  # [B, G, S, hd]
 
         dn_sc = self.dn_scaled_l[pos_idx]
         dv_t = self.dv_t_l[pos_idx]
+        dk_r_scaled = (self.dk_r_full_l[pos_idx].float() * scale).to(dt)
+        has_nope = d_nope > 0 and dn_sc is not None
+
+        # Batch up to 512 queries per Tensor-Core GEMM pass while bounding historical windows to `h_blk <= 4096`
+        q_super = max(int(q_chunk), 512)
         ao_chunks: list[torch.Tensor] = []
 
-        for q0 in range(0, S, q_chunk):
-            q1 = min(S, q0 + q_chunk)
-            Q_c = q1 - q0
-            qg_blk = q_cur_rot[:, :, q0:q1, :].view(B, G, n_rep, Q_c, hd)
-
-            sc_past_rot = torch.einsum(
-                "bgnqd,bgkd->bgnqk", qg_blk[..., :d_rot].float() * self.bb.scale, kr_past_rot.float()
-            ).reshape(B, H, Q_c, t0_p)
-
-            if d_nope > 0 and dn_sc is not None:
-                q_nope_flat = qg_blk[..., d_rot:].reshape(B, G, n_rep * Q_c, d_nope)
-                q_tilde_blk = torch.matmul(q_nope_flat, dn_sc).view(B, H, Q_c, slot.d_abs)
-                sc_past = sc_past_rot + torch.einsum("bhqd,bkd->bhqk", q_tilde_blk.float(), Ca_past.float())
+        for qs0 in range(0, S, q_super):
+            qs1 = min(S, qs0 + q_super)
+            Q_s = qs1 - qs0
+            qg_s = q_cur_rot[:, :, qs0:qs1, :]  # [B, H, Q_s, hd]
+            q_rot_s = qg_s[..., :d_rot].reshape(B, G, n_rep * Q_s, d_rot).contiguous()
+            if has_nope:
+                qn_gn = qg_s[..., d_rot:].reshape(B, G, n_rep * Q_s, d_nope).contiguous()
+                qt_s = torch.matmul(qn_gn, dn_sc).reshape(B, H * Q_s, slot.d_abs).contiguous()
             else:
-                sc_past = sc_past_rot
+                qt_s = None
 
-            k_sub = k_cur_rot[:, :, :q1, :]
-            v_sub = v_cur[:, :, :q1, :]
-            sc_cur = torch.einsum(
-                "bgnqd,bgkd->bgnqk", qg_blk.float() * self.bb.scale, k_sub.float()
-            ).reshape(B, H, Q_c, q1)
-            q_idx = torch.arange(q0, q1, device=self.dev).unsqueeze(1)
-            k_idx = torch.arange(0, q1, device=self.dev).unsqueeze(0)
-            sc_cur = sc_cur.masked_fill((k_idx > q_idx).view(1, 1, Q_c, q1), float("-inf"))
+            rows_s = B * H * Q_s
+            m_s = torch.full((rows_s,), float("-inf"), dtype=torch.float32, device=self.dev)
+            l_s = torch.zeros((rows_s,), dtype=torch.float32, device=self.dev)
+            alpha_s = torch.empty((rows_s,), dtype=torch.float32, device=self.dev)
+            cbar_s = torch.zeros((rows_s, slot.d_abs), dtype=torch.float32, device=self.dev)
+            p_buf_s = torch.empty((rows_s, min(t0_p, h_blk)), dtype=dt, device=self.dev)
 
-            m_all = torch.maximum(sc_past.amax(dim=-1, keepdim=True), sc_cur.amax(dim=-1, keepdim=True))
-            e_past = torch.exp(sc_past - m_all)
-            e_cur = torch.exp(sc_cur - m_all)
-            denom = (e_past.sum(dim=-1, keepdim=True) + e_cur.sum(dim=-1, keepdim=True)).clamp_min(1e-30)
-            p_past = (e_past / denom).to(dt)
-            p_cur = (e_cur / denom).to(dt)
+            # 1. Stream historical KV `[0 : t0_p)` in bounded `h_blk` Tensor-Core tiles
+            for h0 in range(0, t0_p, h_blk):
+                h1 = min(t0_p, h0 + h_blk)
+                H_len = h1 - h0
 
-            c_bar_blk = torch.einsum("bhqk,bkd->bhqd", p_past, Ca_past).view(B, G, n_rep * Q_c, slot.d_abs)
-            ao_past = torch.matmul(c_bar_blk, dv_t).view(B, H, Q_c, hd)
-            ao_cur = torch.einsum("bgnqk,bgkd->bgnqd", p_cur.view(B, G, n_rep, Q_c, q1), v_sub).reshape(B, H, Q_c, hd)
-            ao_chunks.append(ao_past + ao_cur)
+                if slot.quant_rope == "fp8_e4m3":
+                    Cr_blk = dequantize_unpack_fp8(slot.C_rope[:, h0:h1, :], slot.C_rope_scale[:, h0:h1], dtype=dt)
+                elif slot.quant_rope == "int4_g64":
+                    Cr_blk = dequantize_unpack_int4_g64(slot.C_rope[:, h0:h1, :], slot.C_rope_scale[:, h0:h1, :], dtype=dt)
+                else:
+                    Cr_blk = slot.C_rope[:, h0:h1, :].to(dt)
+
+                if slot.quant_abs == "fp8_e4m3":
+                    Ca_blk = dequantize_unpack_fp8(slot.C_abs[:, h0:h1, :], slot.C_abs_scale[:, h0:h1], dtype=dt)
+                elif slot.quant_abs == "int4_g64":
+                    Ca_blk = dequantize_unpack_int4_g64(slot.C_abs[:, h0:h1, :], slot.C_abs_scale[:, h0:h1, :], dtype=dt)
+                else:
+                    Ca_blk = slot.C_abs[:, h0:h1, :].to(dt)
+
+                kr_pre_blk = F.linear(Cr_blk, dk_r_scaled).view(B, H_len, G, d_rot).transpose(1, 2)
+                cos_blk = slot.cos_full[h0:h1].to(dt).unsqueeze(0)
+                sin_blk = slot.sin_full[h0:h1].to(dt).unsqueeze(0)
+                kr_blk_t = apply_partial_rope_hf(kr_pre_blk, cos_blk, sin_blk).transpose(-1, -2).contiguous()
+                Ca_blk_c = Ca_blk.contiguous()
+
+                # Fuse `sc_rot + qt @ Ca^T` directly inside cuBLAS Tensor-Core `baddbmm` epilogue (zero FP32 score materialization!)
+                sc_3d = torch.matmul(q_rot_s, kr_blk_t).view(B, H * Q_s, H_len)
+                if qt_s is not None:
+                    torch.baddbmm(sc_3d, qt_s, Ca_blk_c.transpose(1, 2), out=sc_3d)
+
+                p_view = p_buf_s[:, :H_len] if H_len == p_buf_s.shape[1] else torch.empty((rows_s, H_len), dtype=dt, device=self.dev)
+                fused_online_softmax_block(sc_3d.view(rows_s, H_len), m_s, l_s, alpha_s, p_view, is_first=(h0 == 0))
+                cbar_step = torch.bmm(p_view.view(B, H * Q_s, H_len), Ca_blk_c).view(rows_s, slot.d_abs)
+                if h0 == 0:
+                    cbar_s.copy_(cbar_step)
+                else:
+                    cbar_s.mul_(alpha_s.unsqueeze(-1)).add_(cbar_step)
+
+            # 2. Merge online historical state with causal current-chunk `[0 : q1)` via Tensor-Core matmul
+            m_4d = m_s.view(B, H, Q_s, 1)
+            l_4d = l_s.view(B, H, Q_s, 1)
+            cbar_4d = cbar_s.view(B, H, Q_s, slot.d_abs)
+
+            for q0 in range(qs0, qs1, q_chunk):
+                q1 = min(qs1, q0 + q_chunk)
+                Q_c = q1 - q0
+                rel0, rel1 = q0 - qs0, q1 - qs0
+                qg_full = q_cur_rot[:, :, q0:q1, :].reshape(B, G, n_rep * Q_c, hd).contiguous()
+                q_idx = torch.arange(q0, q1, device=self.dev).unsqueeze(1)
+
+                m_c = m_4d[:, :, rel0:rel1, :]
+                l_c = l_4d[:, :, rel0:rel1, :]
+                cbar_acc_c = cbar_4d[:, :, rel0:rel1, :]
+
+                if q1 <= h_blk:
+                    k_sub_t = k_cur_rot[:, :, :q1, :].transpose(-1, -2).contiguous()
+                    v_sub = v_cur[:, :, :q1, :]
+                    sc_cur = torch.matmul(qg_full, k_sub_t).view(B, H, Q_c, q1).float() * scale
+                    k_idx = torch.arange(0, q1, device=self.dev).unsqueeze(0)
+                    sc_cur = sc_cur.masked_fill((k_idx > q_idx).view(1, 1, Q_c, q1), float("-inf"))
+
+                    m_cur = sc_cur.amax(dim=-1, keepdim=True)
+                    m_all = torch.maximum(m_c, m_cur)
+                    alpha_past = torch.exp(m_c - m_all)
+                    e_cur = torch.exp(sc_cur - m_all)
+                    denom = (l_c * alpha_past + e_cur.sum(dim=-1, keepdim=True)).clamp_min(1e-30)
+
+                    cbar_norm = ((cbar_acc_c * alpha_past) / denom).to(dt).reshape(B, G, n_rep * Q_c, slot.d_abs)
+                    ao_past = torch.matmul(cbar_norm, dv_t).view(B, H, Q_c, hd)
+                    p_cur = (e_cur / denom).to(dt).view(B, G, n_rep * Q_c, q1)
+                    ao_cur = torch.matmul(p_cur, v_sub).view(B, H, Q_c, hd)
+                    ao_chunks.append(ao_past + ao_cur)
+                else:
+                    m_c = m_c.clone()
+                    l_c = l_c.clone()
+                    cbar_acc_c = cbar_acc_c.clone()
+                    ao_cur_acc = torch.zeros((B, H, Q_c, hd), dtype=torch.float32, device=self.dev)
+                    for c0 in range(0, q1, h_blk):
+                        c1 = min(q1, c0 + h_blk)
+                        C_len = c1 - c0
+                        k_sub_t = k_cur_rot[:, :, c0:c1, :].transpose(-1, -2).contiguous()
+                        v_sub = v_cur[:, :, c0:c1, :]
+                        sc_cur = torch.matmul(qg_full, k_sub_t).view(B, H, Q_c, C_len).float() * scale
+                        if c1 > q0:
+                            k_idx = torch.arange(c0, c1, device=self.dev).unsqueeze(0)
+                            sc_cur = sc_cur.masked_fill((k_idx > q_idx).view(1, 1, Q_c, C_len), float("-inf"))
+                        m_blk = sc_cur.amax(dim=-1, keepdim=True)
+                        m_new = torch.maximum(m_c, m_blk)
+                        alpha = torch.where(m_new == float("-inf"), torch.zeros_like(m_c), torch.exp(m_c - m_new))
+                        p_blk = torch.where(m_new == float("-inf"), torch.zeros_like(sc_cur), torch.exp(sc_cur - m_new))
+                        m_c = m_new
+                        l_c = l_c * alpha + p_blk.sum(dim=-1, keepdim=True)
+                        cbar_acc_c = cbar_acc_c * alpha
+                        ao_step = torch.matmul(p_blk.to(dt).view(B, G, n_rep * Q_c, C_len), v_sub).view(B, H, Q_c, hd).float()
+                        ao_cur_acc = ao_cur_acc * alpha + ao_step
+
+                    denom = l_c.clamp_min(1e-30)
+                    cbar_norm = (cbar_acc_c / denom).to(dt).reshape(B, G, n_rep * Q_c, slot.d_abs)
+                    ao_past = torch.matmul(cbar_norm, dv_t).view(B, H, Q_c, hd)
+                    ao_cur = (ao_cur_acc / denom).to(dt)
+                    ao_chunks.append(ao_past + ao_cur)
 
         return torch.cat(ao_chunks, dim=2).transpose(1, 2).reshape(B, S, H * hd)
 

@@ -414,12 +414,167 @@ if HAS_TRITON:
                 tl.store(OutAbs_ptr + idx * stride_oa + g * 64 + 32 + offs32, v_hi)
 
     @triton.jit
+    def _solokv_unpack_paged_sparse_blocks_kernel(
+        KVCache_ptr,      # [num_blocks, PAGE_SIZE, ROW_BYTES] uint8
+        BlockTableRow_ptr,
+        ActiveBlks_ptr,   # [n_active] int32 sorted global QSA block IDs
+        OutRot_ptr,       # [u_len, R_DIM] work_dt
+        OutAbs_ptr,       # [u_len, D_ABS] work_dt
+        past_len,
+        num_cache_blocks,
+        page_table_width,
+        stride_kv_blk,
+        stride_kv_tok,
+        stride_or,
+        stride_oa,
+        COMPRESS_RATIO: tl.constexpr,
+        PAGE_SIZE: tl.constexpr,
+        R_DIM: tl.constexpr,
+        D_ABS: tl.constexpr,
+        QUANT_ROPE: tl.constexpr,
+        QUANT_ABS: tl.constexpr,
+        OFF_CR: tl.constexpr,
+        OFF_CA: tl.constexpr,
+        OFF_CRS: tl.constexpr,
+        OFF_CAS: tl.constexpr,
+        USE_BF16: tl.constexpr = True,
+    ):
+        """Gathers & unpacks ONLY the `u_len = n_active * COMPRESS_RATIO` active QSA historical tokens."""
+        work_dt: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        ptr16_dt: tl.constexpr = tl.pointer_type(tl.bfloat16) if USE_BF16 else tl.pointer_type(tl.float16)
+
+        idx = tl.program_id(0).to(tl.int64)
+        g_blk = tl.load(ActiveBlks_ptr + (idx // COMPRESS_RATIO)).to(tl.int64)
+        tok_pos = g_blk * COMPRESS_RATIO + (idx % COMPRESS_RATIO)
+        valid_tok = (tok_pos >= 0) & (tok_pos < past_len)
+        safe_tok = tl.where(valid_tok, tok_pos, 0)
+
+        l_page = safe_tok // PAGE_SIZE
+        p_off = safe_tok % PAGE_SIZE
+        valid_pt = valid_tok & (l_page < page_table_width)
+        phys_page = tl.load(
+            BlockTableRow_ptr + tl.minimum(l_page, tl.maximum(page_table_width - 1, 0)),
+            mask=valid_pt,
+            other=-1,
+        ).to(tl.int64)
+        valid_page = valid_pt & (phys_page >= 0) & (phys_page < num_cache_blocks)
+        safe_page = tl.where(valid_page, phys_page, 0)
+        src_row = KVCache_ptr + safe_page * stride_kv_blk + p_off * stride_kv_tok
+
+        offs32 = tl.arange(0, 32).to(tl.int64)
+        offs64 = tl.arange(0, 64).to(tl.int64)
+        offs128 = tl.arange(0, 128).to(tl.int64)
+
+        if QUANT_ROPE == 0:
+            cr_16_ptr = tl.cast(src_row + OFF_CR, ptr16_dt)
+            for r0 in range(0, R_DIM, 64):
+                o = r0 + offs64
+                m = o < R_DIM
+                v = tl.load(cr_16_ptr + o, mask=valid_page & m, other=0.0).to(work_dt)
+                tl.store(OutRot_ptr + idx * stride_or + o, v, mask=m)
+        elif QUANT_ROPE == 1:
+            sc_r = tl.load(tl.cast(src_row + OFF_CRS, tl.pointer_type(tl.float16)), mask=valid_page, other=0.0).to(tl.float32)
+            for r0 in range(0, R_DIM, 64):
+                o = r0 + offs64
+                m = o < R_DIM
+                u8_r = tl.load(src_row + OFF_CR + o, mask=valid_page & m, other=0)
+                v = (_u8_fp8e4m3_to_f32(u8_r) * sc_r).to(work_dt)
+                tl.store(OutRot_ptr + idx * stride_or + o, v, mask=m)
+        else:
+            crs_f16_ptr = tl.cast(src_row + OFF_CRS, tl.pointer_type(tl.float16))
+            for g in range(0, R_DIM // 64):
+                sg = tl.load(crs_f16_ptr + g, mask=valid_page, other=0.0).to(tl.float32)
+                p_u8 = tl.load(src_row + OFF_CR + g * 32 + offs32, mask=valid_page, other=136)
+                v_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg).to(work_dt)
+                v_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg).to(work_dt)
+                tl.store(OutRot_ptr + idx * stride_or + g * 64 + offs32, v_lo)
+                tl.store(OutRot_ptr + idx * stride_or + g * 64 + 32 + offs32, v_hi)
+
+        if QUANT_ABS == 0:
+            ca_16_ptr = tl.cast(src_row + OFF_CA, ptr16_dt)
+            for d0 in range(0, D_ABS, 128):
+                o = d0 + offs128
+                m = o < D_ABS
+                v = tl.load(ca_16_ptr + o, mask=valid_page & m, other=0.0).to(work_dt)
+                tl.store(OutAbs_ptr + idx * stride_oa + o, v, mask=m)
+        elif QUANT_ABS == 1:
+            sc_a = tl.load(tl.cast(src_row + OFF_CAS, tl.pointer_type(tl.float16)), mask=valid_page, other=0.0).to(tl.float32)
+            for d0 in range(0, D_ABS, 128):
+                o = d0 + offs128
+                m = o < D_ABS
+                u8_a = tl.load(src_row + OFF_CA + o, mask=valid_page & m, other=0)
+                v = (_u8_fp8e4m3_to_f32(u8_a) * sc_a).to(work_dt)
+                tl.store(OutAbs_ptr + idx * stride_oa + o, v, mask=m)
+        else:
+            cas_f16_ptr = tl.cast(src_row + OFF_CAS, tl.pointer_type(tl.float16))
+            for g in range(0, D_ABS // 64):
+                sg = tl.load(cas_f16_ptr + g, mask=valid_page, other=0.0).to(tl.float32)
+                p_u8 = tl.load(src_row + OFF_CA + g * 32 + offs32, mask=valid_page, other=136)
+                v_lo = (((p_u8 & 0x0F).to(tl.float32) - 8.0) * sg).to(work_dt)
+                v_hi = (((p_u8 >> 4).to(tl.float32) - 8.0) * sg).to(work_dt)
+                tl.store(OutAbs_ptr + idx * stride_oa + g * 64 + offs32, v_lo)
+                tl.store(OutAbs_ptr + idx * stride_oa + g * 64 + 32 + offs32, v_hi)
+
+    @triton.jit
+    def _solokv_fuse_rope_pack_kh_kernel(
+        KrPre_ptr,        # [n_rows, G, D_ROT] work_dt
+        Kn_ptr,           # [n_rows, G, D_NOPE] work_dt (strided slice of pf_knv)
+        CosSin_ptr,       # [MAX_POS, D_ROT]
+        ActiveBlks_ptr,   # [n_active] int32 (used when IS_SPARSE)
+        KhOut_ptr,        # [n_rows, G, HD] work_dt
+        h0,
+        past_len,
+        stride_kr_n, stride_kr_g,
+        stride_kn_n, stride_kn_g,
+        stride_cs_p,
+        stride_kh_n, stride_kh_g,
+        COMPRESS_RATIO: tl.constexpr,
+        G: tl.constexpr,
+        D_ROT: tl.constexpr,
+        D_HALF: tl.constexpr,
+        D_NOPE: tl.constexpr,
+        IS_SPARSE: tl.constexpr = False,
+        USE_BF16: tl.constexpr = True,
+    ):
+        """Fuses exact FP32 RoPE rotation + `[K_rot, K_nope]` assembly into `kh_w` in a single pass."""
+        work_dt: tl.constexpr = tl.bfloat16 if USE_BF16 else tl.float16
+        idx = tl.program_id(0).to(tl.int64)
+        if IS_SPARSE:
+            g_blk = tl.load(ActiveBlks_ptr + (idx // COMPRESS_RATIO)).to(tl.int64)
+            tok_pos = g_blk * COMPRESS_RATIO + (idx % COMPRESS_RATIO)
+        else:
+            tok_pos = h0 + idx
+        valid_tok = (tok_pos >= 0) & (tok_pos < past_len)
+        safe_pos = tl.where(valid_tok, tok_pos, 0)
+
+        offs_dh = tl.arange(0, D_HALF).to(tl.int64)
+        cos_v = tl.load(CosSin_ptr + safe_pos * stride_cs_p + offs_dh, mask=valid_tok, other=1.0).to(tl.float32)
+        sin_v = tl.load(CosSin_ptr + safe_pos * stride_cs_p + D_HALF + offs_dh, mask=valid_tok, other=0.0).to(tl.float32)
+
+        for g in tl.static_range(G):
+            kr_base = KrPre_ptr + idx * stride_kr_n + g * stride_kr_g
+            kh_base = KhOut_ptr + idx * stride_kh_n + g * stride_kh_g
+            k1 = tl.load(kr_base + offs_dh, mask=valid_tok, other=0.0).to(tl.float32)
+            k2 = tl.load(kr_base + D_HALF + offs_dh, mask=valid_tok, other=0.0).to(tl.float32)
+            tl.store(kh_base + offs_dh, (k1 * cos_v - k2 * sin_v).to(work_dt))
+            tl.store(kh_base + D_HALF + offs_dh, (k2 * cos_v + k1 * sin_v).to(work_dt))
+            if D_NOPE > 0:
+                kn_base = Kn_ptr + idx * stride_kn_n + g * stride_kn_g
+                offs64 = tl.arange(0, 64).to(tl.int64)
+                for n0 in range(0, D_NOPE, 64):
+                    on = n0 + offs64
+                    mn = on < D_NOPE
+                    vn = tl.load(kn_base + on, mask=valid_tok & mn, other=0.0).to(work_dt)
+                    tl.store(kh_base + D_ROT + on, vn, mask=mn)
+
+    @triton.jit
     def _solokv_qsa_flash_hd256_step_kernel(
         Qrot_ptr,         # [N, H=16, HD=256] work_dt
         Kcur_ptr,         # [N, G=2, HD=256] work_dt
         Vcur_ptr,         # [N, G=2, HD=256] work_dt
         Khist_ptr,        # [h_len, G=2, HD=256] work_dt (valid when HAS_HIST_WINDOW)
         Vhist_ptr,        # [h_len, G=2, HD=256] work_dt (valid when HAS_HIST_WINDOW)
+        BlkMap_ptr,       # [n_hist_blks] int32 global_blk -> compact_blk (used when SPARSE_HIST)
         Gate_ptr,         # [N, H=16, HD=256] work_dt (used when FINAL_STEP)
         SelIdx_ptr,       # [N, BLOCK_TOPK=512] int32
         TokToReq_ptr,     # [N] int32 (used when BATCHED_FRESH)
@@ -456,6 +611,7 @@ if HAS_TRITON:
         HAS_HIST_WINDOW: tl.constexpr,
         FINAL_STEP: tl.constexpr,
         BATCHED_FRESH: tl.constexpr,
+        SPARSE_HIST: tl.constexpr = False,
         USE_BF16: tl.constexpr = True,
         BLOCK_N: tl.constexpr = 64,
     ):
@@ -525,11 +681,17 @@ if HAS_TRITON:
             )
             in_bounds = (cols < valid_count) & (sel_tok >= 0) & (sel_tok <= pos)
 
-            # Part A: Historical window `[h0, h1)` from decompressed `(Khist, Vhist)`
+            # Part A: Historical window `[h0, h1)` (dense or compact sparse union) from decompressed `(Khist, Vhist)`
             if HAS_HIST_WINDOW:
                 act_h = in_bounds & (sel_tok >= h0) & (sel_tok < h1)
                 if tl.max(act_h.to(tl.int32), axis=0) > 0:
-                    h_idx = tl.where(act_h, sel_tok - h0, 0).to(tl.int64)
+                    if SPARSE_HIST:
+                        safe_sel = tl.where(act_h, sel_tok, 0)
+                        g_blk = safe_sel // COMPRESS_RATIO
+                        c_blk = tl.maximum(tl.load(BlkMap_ptr + g_blk, mask=act_h, other=0), 0).to(tl.int64)
+                        h_idx = c_blk * COMPRESS_RATIO + (safe_sel % COMPRESS_RATIO).to(tl.int64)
+                    else:
+                        h_idx = tl.where(act_h, sel_tok - h0, 0).to(tl.int64)
                     s_tile = tl.zeros((16, BLOCK_N), dtype=tl.float32)
                     for g in tl.static_range(G):
                         g_mk = (offs_h >= g * N_REP) & (offs_h < (g + 1) * N_REP)
@@ -1391,6 +1553,7 @@ class SoloKVvLLMRuntime:
             + _round_up(HC * G * hd * 2, 256) * 2
             + _round_up(M * H * 4, 256) * 2
             + _round_up(M * H * hd * 4, 256)
+            + _round_up(65536 * 4, 256)
             + 2048
         )
         self._scratch_pool = torch.empty((max(dec_bytes, pf_bytes),), dtype=torch.uint8, device=self.dev)
@@ -1417,6 +1580,7 @@ class SoloKVvLLMRuntime:
         self.pf_m, poff = _carve_view(self._scratch_pool, poff, (M, H), torch.float32)
         self.pf_l, poff = _carve_view(self._scratch_pool, poff, (M, H), torch.float32)
         self.pf_acc, poff = _carve_view(self._scratch_pool, poff, (M, H, hd), torch.float32)
+        self.pf_blk_map, poff = _carve_view(self._scratch_pool, poff, (65536,), torch.int32)
 
     def ensure_capacity(self, n_toks: int) -> None:
         if n_toks <= self.max_tokens:
@@ -2595,6 +2759,7 @@ def _install_vllm_patches() -> bool:
                     v_raw[:num_tokens],
                     dummy_h,
                     dummy_h,
+                    rt.pf_blk_map,
                     gate_3d,
                     selected,
                     indexer_metadata.token_to_req,
@@ -2631,6 +2796,7 @@ def _install_vllm_patches() -> bool:
                     HAS_HIST_WINDOW=False,
                     FINAL_STEP=True,
                     BATCHED_FRESH=True,
+                    SPARSE_HIST=False,
                     USE_BF16=rt.use_bf16,
                     BLOCK_N=64,
                     num_warps=4,
@@ -2640,6 +2806,8 @@ def _install_vllm_patches() -> bool:
                 # 1) Run all prefill requests (`q_len >= 32`) first using the prefill view of `_scratch_pool`
                 decode_ranges: list[tuple[int, int]] = []
                 dummy_h = rt.pf_k_hist[:1]
+                cr = int(self.indexer.compress_ratio)
+                btk = int(self.indexer.block_topk)
                 for req_i in range(plan["n_reqs"]):
                     qs = plan["starts"][req_i]
                     qe = plan["ends"][req_i]
@@ -2660,6 +2828,7 @@ def _install_vllm_patches() -> bool:
                             v_raw[:num_tokens],
                             dummy_h,
                             dummy_h,
+                            rt.pf_blk_map,
                             gate_3d,
                             selected,
                             indexer_metadata.token_to_req,
@@ -2686,8 +2855,8 @@ def _install_vllm_patches() -> bool:
                             m_sub.stride(0),
                             acc_sub.stride(0), acc_sub.stride(1),
                             output.stride(0), output.stride(1),
-                            BLOCK_TOPK=self.indexer.block_topk,
-                            COMPRESS_RATIO=self.indexer.compress_ratio,
+                            BLOCK_TOPK=btk,
+                            COMPRESS_RATIO=cr,
                             H=H,
                             G=G,
                             N_REP=n_rep,
@@ -2696,6 +2865,7 @@ def _install_vllm_patches() -> bool:
                             HAS_HIST_WINDOW=False,
                             FINAL_STEP=True,
                             BATCHED_FRESH=False,
+                            SPARSE_HIST=False,
                             USE_BF16=rt.use_bf16,
                             BLOCK_N=64,
                             num_warps=4,
@@ -2703,23 +2873,100 @@ def _install_vllm_patches() -> bool:
                         )
                     else:
                         bt_row = bt[req_i]
-                        for h0 in range(0, pl, rt.hist_chunk):
-                            h1 = min(pl, h0 + rt.hist_chunk)
-                            hlen = h1 - h0
-                            cr_h = rt.pf_c_rot[:hlen]
-                            ca_h = rt.pf_c_abs[:hlen]
-                            _solokv_unpack_paged_range_kernel[(hlen,)](
+                        n_hist_blks = (pl + cr - 1) // cr
+                        sel_sub = selected[qs:qe, :btk]
+                        vis_blks = ((indexer_metadata.logical_positions[qs:qe] + 1) // cr).clamp(0, btk).unsqueeze(1)
+                        col_idx = torch.arange(btk, device=output.device, dtype=vis_blks.dtype).unsqueeze(0)
+                        valid_hist = (col_idx < vis_blks) & (sel_sub >= 0) & (sel_sub < n_hist_blks)
+
+                        active_mask = torch.zeros((n_hist_blks + 1,), dtype=torch.bool, device=output.device)
+                        safe_blks = torch.where(valid_hist, sel_sub.to(torch.int64), n_hist_blks).reshape(-1)
+                        active_mask.scatter_(0, safe_blks, True)
+                        if (pl % cr) != 0:
+                            active_mask[pl // cr] = True
+                        hist_mask = active_mask[:n_hist_blks]
+                        active_blks = torch.nonzero(hist_mask, as_tuple=False).squeeze(-1).to(torch.int32)
+                        n_active = int(active_blks.numel())
+                        u_len = n_active * cr
+
+                        if n_active == 0:
+                            _solokv_qsa_flash_hd256_step_kernel[(ql,)](
+                                q_rot[:num_tokens],
+                                k_rot[:num_tokens],
+                                v_raw[:num_tokens],
+                                dummy_h,
+                                dummy_h,
+                                rt.pf_blk_map,
+                                gate_3d,
+                                selected,
+                                indexer_metadata.token_to_req,
+                                indexer_metadata.query_start_loc,
+                                indexer_metadata.logical_positions,
+                                m_sub,
+                                l_sub,
+                                acc_sub,
+                                output[:num_tokens],
+                                qs,
+                                pl,
+                                0,
+                                0,
+                                float(self.scaling),
+                                num_tokens,
+                                num_reqs,
+                                q_rot.stride(0), q_rot.stride(1),
+                                k_rot.stride(0), k_rot.stride(1),
+                                v_raw.stride(0), v_raw.stride(1),
+                                dummy_h.stride(0), dummy_h.stride(1),
+                                dummy_h.stride(0), dummy_h.stride(1),
+                                gate_3d.stride(0), gate_3d.stride(1),
+                                selected.stride(0),
+                                m_sub.stride(0),
+                                acc_sub.stride(0), acc_sub.stride(1),
+                                output.stride(0), output.stride(1),
+                                BLOCK_TOPK=btk,
+                                COMPRESS_RATIO=cr,
+                                H=H,
+                                G=G,
+                                N_REP=n_rep,
+                                HD=hd,
+                                FIRST_STEP=True,
+                                HAS_HIST_WINDOW=False,
+                                FINAL_STEP=True,
+                                BATCHED_FRESH=False,
+                                SPARSE_HIST=False,
+                                USE_BF16=rt.use_bf16,
+                                BLOCK_N=64,
+                                num_warps=4,
+                                num_stages=2,
+                            )
+                        elif u_len <= rt.hist_chunk:
+                            # Fast Path (Sparse Union Gather): unpack & GEMM-reconstruct ONLY `u_len` unique tokens!
+                            if rt.pf_blk_map.numel() < n_hist_blks:
+                                rt.pf_blk_map = torch.empty((_round_up(n_hist_blks, 4096),), dtype=torch.int32, device=output.device)
+                            bmap = rt.pf_blk_map[:n_hist_blks]
+                            bmap.fill_(-1)
+                            bmap.scatter_(
+                                0,
+                                active_blks.to(torch.int64),
+                                torch.arange(n_active, device=output.device, dtype=torch.int32),
+                            )
+
+                            cr_h = rt.pf_c_rot[:u_len]
+                            ca_h = rt.pf_c_abs[:u_len]
+                            _solokv_unpack_paged_sparse_blocks_kernel[(u_len,)](
                                 kv_3d,
                                 bt_row,
+                                active_blks,
                                 cr_h,
                                 ca_h,
-                                h0,
+                                pl,
                                 num_blocks,
                                 pt_width,
                                 kv_3d.stride(0),
                                 kv_3d.stride(1),
                                 cr_h.stride(0),
                                 ca_h.stride(0),
+                                COMPRESS_RATIO=cr,
                                 PAGE_SIZE=page_size,
                                 R_DIM=layout.r_dim,
                                 D_ABS=d_abs,
@@ -2732,33 +2979,46 @@ def _install_vllm_patches() -> bool:
                                 USE_BF16=rt.use_bf16,
                                 num_warps=4,
                             )
-                            kr_pre = torch.matmul(cr_h, rt.dk_rope_sc_l[pos_idx].t()).view(hlen, G, d_rot)
-                            pos_win = torch.arange(h0, h1, device=output.device, dtype=torch.long)
-                            cs_win = cos_sin.index_select(0, pos_win)
-                            cos_w = cs_win[:, :d_half].unsqueeze(1).float()
-                            sin_w = cs_win[:, d_half : 2 * d_half].unsqueeze(1).float()
-                            kr_f = kr_pre.float()
-                            k1_w, k2_w = kr_f[..., :d_half], kr_f[..., d_half:]
-                            kr_rot = torch.cat([k1_w * cos_w - k2_w * sin_w, k2_w * cos_w + k1_w * sin_w], dim=-1).to(rt.dt)
 
-                            knv_h = rt.pf_knv[:hlen]
+                            kr_pre_2d = rt.pf_v_hist.view(-1)[: u_len * G * d_rot].view(u_len, G * d_rot)
+                            torch.matmul(cr_h, rt.dk_rope_sc_l[pos_idx].t(), out=kr_pre_2d)
+                            kr_pre = kr_pre_2d.view(u_len, G, d_rot)
+
+                            knv_h = rt.pf_knv[:u_len]
                             torch.matmul(ca_h, rt.d_knope_v_l[pos_idx].t(), out=knv_h)
-                            kn_h = knv_h[:, : G * d_nope].view(hlen, G, d_nope)
-                            vh_w = knv_h[:, G * d_nope :].view(hlen, G, hd)
-                            kh_w = rt.pf_k_hist[:hlen]
-                            vh_buf = rt.pf_v_hist[:hlen]
-                            kh_w[:, :, :d_rot].copy_(kr_rot)
-                            kh_w[:, :, d_rot:].copy_(kn_h)
-                            vh_buf.copy_(vh_w)
+                            kn_h = knv_h[:, : G * max(d_nope, 1)].view(u_len, G, max(d_nope, 1))
+                            vh_w = knv_h[:, G * d_nope :].view(u_len, G, hd)
+                            kh_w = rt.pf_k_hist[:u_len]
 
-                            is_first = (h0 == 0)
-                            is_final = (h1 == pl)
+                            _solokv_fuse_rope_pack_kh_kernel[(u_len,)](
+                                kr_pre,
+                                kn_h,
+                                cos_sin,
+                                active_blks,
+                                kh_w,
+                                0,
+                                pl,
+                                kr_pre.stride(0), kr_pre.stride(1),
+                                kn_h.stride(0), kn_h.stride(1),
+                                cos_sin.stride(0),
+                                kh_w.stride(0), kh_w.stride(1),
+                                COMPRESS_RATIO=cr,
+                                G=G,
+                                D_ROT=d_rot,
+                                D_HALF=d_half,
+                                D_NOPE=d_nope,
+                                IS_SPARSE=True,
+                                USE_BF16=rt.use_bf16,
+                                num_warps=4,
+                            )
+
                             _solokv_qsa_flash_hd256_step_kernel[(ql,)](
                                 q_rot[:num_tokens],
                                 k_rot[:num_tokens],
                                 v_raw[:num_tokens],
                                 kh_w,
-                                vh_buf,
+                                vh_w,
+                                bmap,
                                 gate_3d,
                                 selected,
                                 indexer_metadata.token_to_req,
@@ -2770,8 +3030,8 @@ def _install_vllm_patches() -> bool:
                                 output[:num_tokens],
                                 qs,
                                 pl,
-                                h0,
-                                h1,
+                                0,
+                                pl,
                                 float(self.scaling),
                                 num_tokens,
                                 num_reqs,
@@ -2779,27 +3039,151 @@ def _install_vllm_patches() -> bool:
                                 k_rot.stride(0), k_rot.stride(1),
                                 v_raw.stride(0), v_raw.stride(1),
                                 kh_w.stride(0), kh_w.stride(1),
-                                vh_buf.stride(0), vh_buf.stride(1),
+                                vh_w.stride(0), vh_w.stride(1),
                                 gate_3d.stride(0), gate_3d.stride(1),
                                 selected.stride(0),
                                 m_sub.stride(0),
                                 acc_sub.stride(0), acc_sub.stride(1),
                                 output.stride(0), output.stride(1),
-                                BLOCK_TOPK=self.indexer.block_topk,
-                                COMPRESS_RATIO=self.indexer.compress_ratio,
+                                BLOCK_TOPK=btk,
+                                COMPRESS_RATIO=cr,
                                 H=H,
                                 G=G,
                                 N_REP=n_rep,
                                 HD=hd,
-                                FIRST_STEP=is_first,
+                                FIRST_STEP=True,
                                 HAS_HIST_WINDOW=True,
-                                FINAL_STEP=is_final,
+                                FINAL_STEP=True,
                                 BATCHED_FRESH=False,
+                                SPARSE_HIST=True,
                                 USE_BF16=rt.use_bf16,
                                 BLOCK_N=64,
                                 num_warps=4,
                                 num_stages=2,
                             )
+                        else:
+                            # Fallback Path (`u_len > rt.hist_chunk`): skip empty historical windows + fused RoPE/pack!
+                            hist_mask_cpu = hist_mask.cpu()
+                            active_wins: list[tuple[int, int]] = []
+                            for h0 in range(0, pl, rt.hist_chunk):
+                                h1 = min(pl, h0 + rt.hist_chunk)
+                                b0 = h0 // cr
+                                b1 = min(n_hist_blks, (h1 + cr - 1) // cr)
+                                if b0 < b1 and bool(hist_mask_cpu[b0:b1].any().item()):
+                                    active_wins.append((h0, h1))
+
+                            for win_idx, (h0, h1) in enumerate(active_wins):
+                                hlen = h1 - h0
+                                cr_h = rt.pf_c_rot[:hlen]
+                                ca_h = rt.pf_c_abs[:hlen]
+                                _solokv_unpack_paged_range_kernel[(hlen,)](
+                                    kv_3d,
+                                    bt_row,
+                                    cr_h,
+                                    ca_h,
+                                    h0,
+                                    num_blocks,
+                                    pt_width,
+                                    kv_3d.stride(0),
+                                    kv_3d.stride(1),
+                                    cr_h.stride(0),
+                                    ca_h.stride(0),
+                                    PAGE_SIZE=page_size,
+                                    R_DIM=layout.r_dim,
+                                    D_ABS=d_abs,
+                                    QUANT_ROPE=layout.qid_rope,
+                                    QUANT_ABS=layout.qid_abs,
+                                    OFF_CR=layout.off_cr,
+                                    OFF_CA=layout.off_ca,
+                                    OFF_CRS=layout.off_crs,
+                                    OFF_CAS=layout.off_cas,
+                                    USE_BF16=rt.use_bf16,
+                                    num_warps=4,
+                                )
+
+                                kr_pre_2d = rt.pf_v_hist.view(-1)[: hlen * G * d_rot].view(hlen, G * d_rot)
+                                torch.matmul(cr_h, rt.dk_rope_sc_l[pos_idx].t(), out=kr_pre_2d)
+                                kr_pre = kr_pre_2d.view(hlen, G, d_rot)
+
+                                knv_h = rt.pf_knv[:hlen]
+                                torch.matmul(ca_h, rt.d_knope_v_l[pos_idx].t(), out=knv_h)
+                                kn_h = knv_h[:, : G * max(d_nope, 1)].view(hlen, G, max(d_nope, 1))
+                                vh_w = knv_h[:, G * d_nope :].view(hlen, G, hd)
+                                kh_w = rt.pf_k_hist[:hlen]
+
+                                _solokv_fuse_rope_pack_kh_kernel[(hlen,)](
+                                    kr_pre,
+                                    kn_h,
+                                    cos_sin,
+                                    bt_row,
+                                    kh_w,
+                                    h0,
+                                    pl,
+                                    kr_pre.stride(0), kr_pre.stride(1),
+                                    kn_h.stride(0), kn_h.stride(1),
+                                    cos_sin.stride(0),
+                                    kh_w.stride(0), kh_w.stride(1),
+                                    COMPRESS_RATIO=cr,
+                                    G=G,
+                                    D_ROT=d_rot,
+                                    D_HALF=d_half,
+                                    D_NOPE=d_nope,
+                                    IS_SPARSE=False,
+                                    USE_BF16=rt.use_bf16,
+                                    num_warps=4,
+                                )
+
+                                is_first = (win_idx == 0)
+                                is_final = (win_idx == len(active_wins) - 1)
+                                _solokv_qsa_flash_hd256_step_kernel[(ql,)](
+                                    q_rot[:num_tokens],
+                                    k_rot[:num_tokens],
+                                    v_raw[:num_tokens],
+                                    kh_w,
+                                    vh_w,
+                                    rt.pf_blk_map,
+                                    gate_3d,
+                                    selected,
+                                    indexer_metadata.token_to_req,
+                                    indexer_metadata.query_start_loc,
+                                    indexer_metadata.logical_positions,
+                                    m_sub,
+                                    l_sub,
+                                    acc_sub,
+                                    output[:num_tokens],
+                                    qs,
+                                    pl,
+                                    h0,
+                                    h1,
+                                    float(self.scaling),
+                                    num_tokens,
+                                    num_reqs,
+                                    q_rot.stride(0), q_rot.stride(1),
+                                    k_rot.stride(0), k_rot.stride(1),
+                                    v_raw.stride(0), v_raw.stride(1),
+                                    kh_w.stride(0), kh_w.stride(1),
+                                    vh_w.stride(0), vh_w.stride(1),
+                                    gate_3d.stride(0), gate_3d.stride(1),
+                                    selected.stride(0),
+                                    m_sub.stride(0),
+                                    acc_sub.stride(0), acc_sub.stride(1),
+                                    output.stride(0), output.stride(1),
+                                    BLOCK_TOPK=btk,
+                                    COMPRESS_RATIO=cr,
+                                    H=H,
+                                    G=G,
+                                    N_REP=n_rep,
+                                    HD=hd,
+                                    FIRST_STEP=is_first,
+                                    HAS_HIST_WINDOW=True,
+                                    FINAL_STEP=is_final,
+                                    BATCHED_FRESH=False,
+                                    SPARSE_HIST=False,
+                                    USE_BF16=rt.use_bf16,
+                                    BLOCK_N=64,
+                                    num_warps=4,
+                                    num_stages=2,
+                                )
 
                 # 2) Run any piggybacking decode requests (`q_len < 32`) sequentially after prefill scratch is free
                 for ds, de in decode_ranges:
