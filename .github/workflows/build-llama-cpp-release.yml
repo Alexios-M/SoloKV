@@ -78,33 +78,42 @@ jobs:
       - name: Checkout SoloKV
         uses: actions/checkout@v4
 
-      - name: Install CUDA 12.4 Toolkit (NVIDIA Official Redist) & Ninja
+      - name: Install CUDA 12.8 Toolkit (NVIDIA Official Redist) & Ninja
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-Null
+          $cudaDir = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          New-Item -ItemType Directory -Force -Path $cudaDir | Out-Null
           choco install unzip ninja -y
-          $pkgs = @(
-            "cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.4.127-archive.zip",
-            "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.4.131-archive.zip",
-            "cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-12.4.127-archive.zip",
-            "libcublas/windows-x86_64/libcublas-windows-x86_64-12.4.5.8-archive.zip",
-            "cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-12.4.127-archive.zip",
-            "cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-12.4.127-archive.zip",
-            "visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-12.4.127-archive.zip",
-            "cuda_nvprof/windows-x86_64/cuda_nvprof-windows-x86_64-12.4.127-archive.zip",
-            "cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.4.127-archive.zip",
-            "cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-12.4.127-archive.zip"
+          $manifest = Invoke-RestMethod -Uri "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json"
+          $components = @(
+            "cuda_cudart",
+            "cuda_nvcc",
+            "cuda_nvrtc",
+            "libcublas",
+            "cuda_nvtx",
+            "cuda_profiler_api",
+            "visual_studio_integration",
+            "cuda_nvprof",
+            "cuda_cccl",
+            "cuda_nvml_dev"
           )
-          foreach ($p in $pkgs) {
-            curl.exe -sSLO "https://developer.download.nvidia.com/compute/cuda/redist/$p"
+          foreach ($comp in $components) {
+            $relPath = $manifest.$comp.'windows-x86_64'.relative_path
+            if (-not $relPath) {
+              throw "Missing windows-x86_64 relative_path for CUDA redist component: $comp"
+            }
+            curl.exe -fsSLO "https://developer.download.nvidia.com/compute/cuda/redist/$relPath"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download CUDA redist component: $relPath"
+            }
           }
-          unzip -q '*.zip' -d "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4"
-          Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\*-archive" -Directory | ForEach-Object {
-            xcopy "$($_.FullName)\*" "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" /E /I /H /Y | Out-Null
+          unzip -q '*.zip' -d $cudaDir
+          Get-ChildItem "$cudaDir\*-archive" -Directory | ForEach-Object {
+            xcopy "$($_.FullName)\*" $cudaDir /E /I /H /Y | Out-Null
           }
-          "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CUDA_PATH_V12_4=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V12_8=$cudaDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Checkout pinned llama.cpp and apply SoloKV patch
         shell: pwsh
@@ -114,7 +123,7 @@ jobs:
           git checkout $env:LLAMA_CPP_COMMIT
           git apply "$env:GITHUB_WORKSPACE/integrations/llama.cpp/solokv-llama-cpp.patch"
 
-      - name: Build llama-server, llama-cli, llama-perplexity (Windows CUDA 12.4)
+      - name: Build llama-server, llama-cli, llama-perplexity (Windows CUDA 12.8)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -122,10 +131,11 @@ jobs:
             -DGGML_NATIVE=OFF ^
             -DGGML_CUDA=ON ^
             -DGGML_CUDA_CCCL_VERSION=v3.4.3 ^
-            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89" ^
+            -DCMAKE_CUDA_ARCHITECTURES="75-real;80-real;86-real;89-real;120" ^
             -DLLAMA_BUILD_TESTS=OFF ^
             -DLLAMA_BUILD_EXAMPLES=OFF
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          if %NINJA_JOBS% GTR 3 set NINJA_JOBS=3
           cmake --build llama-build --config Release -j %NINJA_JOBS% --target llama-server llama-cli llama-perplexity
 
       - name: Package Windows CUDA archive (with bundled CUDA Runtime DLLs)
@@ -162,9 +172,18 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum solokv-llama-cpp-linux-x64-cuda12.tar.gz solokv-llama-cpp-windows-x64-cuda12.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Attach prebuilt archives to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
             release-assets/solokv-llama-cpp-linux-x64-cuda12.tar.gz
             release-assets/solokv-llama-cpp-windows-x64-cuda12.zip
+            release-assets/SHA256SUMS.txt

@@ -15,6 +15,7 @@
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#community-ecosystem--hardware-reports">Ecosystem</a> ·
   <a href="#supported-architectures--contributing">Architectures</a> ·
+  <a href="#contributors">Contributors</a> ·
   <a href="#citation">Citation</a>
 </p>
 
@@ -212,7 +213,7 @@ SoloKV separates portable `.safetensors` shared-KV subspace weights from engine-
 | Runtime / Engine | Hardware & OS | Model & Tier | Verified Context & Measured Impact | Contributor & Report |
 | :--- | :--- | :--- | :--- | :--- |
 | **Basalt** (`qwen4exp` Blackwell CUDA, experimental) | Windows 11 · RTX 5080 16 GB + 64 GB RAM | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K (512K) context verified** · 2-turn passkey recall passed · host working-set RAM reduced **`28.58 GiB → 18.00 GiB` (`-10.59 GiB`)** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
-| **Radiance / Brilliance** (`qwen4exp` AMD ROCm/HIP, experimental) | Windows 11 · AMD RX 7900 XT 20 GB (`gfx1100`, ROCm 10.2) | `Qwen4-35B-A3B` + `SoloKV-INT4` (all 4 tiers supported) | **500K context decode `114.8 tok/s`** (vs `122.4 tok/s` native 4-bit KV) · 30K/500K A/B & 5/5 `ctest` passed | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
+| **Radiance / Brilliance** (`qwen4exp` AMD ROCm/HIP) | Windows 11 · AMD RX 7900 XT 20 GB (`gfx1100`) & R9700 (`gfx1201`) | `Qwen4-35B-A3B` + `SoloKV-INT4` (all 4 tiers supported) | **500K context decode `114.8 tok/s`** (vs `122.4 tok/s` native 4-bit KV) · 5/5 `ctest` passed · hand-integrated upstream for RDNA 3 & RDNA 4 (8K–512K verified) | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
 
 Community engine ports and hardware measurement reports (including `llama.cpp`, `SGLang`, `Basalt`, AMD ROCm/HIP, and Apple Silicon MLX/Metal) are welcome via GitHub Issues.
 
@@ -232,6 +233,18 @@ Single-slot cross-layer shared KV caching is naturally suited to modern hybrid a
 GitHub Issues, hardware benchmark reports, model adaptation requests, and standalone community runtime ports or forks (across vLLM, SGLang, llama.cpp, Strata, Basalt, ROCm/HIP, and MLX — featured directly in the Community Ecosystem list above) are warmly welcome. During this early architecture iteration phase, the core SoloKV repository is temporarily maintained in-house by the author to keep the core design and provenance unified before opening broader community co-maintenance in a later phase. For developers and AI coding agents (Claude Code, Cursor, Codex) building standalone ports or integrations, the universal cross-model / cross-engine porting specification and golden reference verifier are provided in [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md), [`AGENTS.md`](AGENTS.md), and [`scripts/verify_reference.py`](scripts/verify_reference.py). More Official SoloKV Native Models are in active preparation.
 
 For research collaboration, custom model adaptation, or production deployment inquiries, feel free to open a GitHub Issue or reach out at [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com). If you would like to support ongoing multi-architecture calibration and open-source compute costs, you can also sponsor the project on [Afdian (爱发电)](https://ifdian.net/a/1024M).
+
+---
+
+## Contributors
+
+Thank you to everyone who has contributed community engine ports, multi-vendor hardware benchmarks, and platform diagnostics to the SoloKV ecosystem:
+
+| Contributor | Contribution |
+| :---: | :--- |
+| <a href="https://github.com/CarlosLiu-1"><img src="https://github.com/CarlosLiu-1.png?size=80" width="40" height="40" alt=""><br>CarlosLiu-1</a> | Built the experimental **Basalt** (`qwen4exp` Blackwell CUDA) SoloKV integration and shared paired 512K (`509K` tokens) A/B measurements and memory profiles (`28.58 → 18.00 GiB` host working set) on Windows 11 + RTX 5080 16 GB. [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+| <a href="https://github.com/a935027590"><img src="https://github.com/a935027590.png?size=80" width="40" height="40" alt=""><br>a935027590</a> | Ported all four SoloKV tiers (`BF16`, `FP8`, `INT4`, `Extreme`) to **Radiance / Brilliance** (`gfx1100` ROCm/HIP) on Windows 11 + RX 7900 XT 20 GB, passing 5/5 golden reference checks and 30K/500K long-context recall tests (subsequently hand-integrated upstream into [Brilliance](https://github.com/adamczhang/Brilliance) across RDNA 3 `gfx1100` and RDNA 4 `gfx1201`). [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [Brilliance PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
+| <a href="https://github.com/chiparon"><img src="https://github.com/chiparon.png?size=80" width="40" height="40" alt=""><br>chiparon</a> | Diagnosed and reported `[N/A]` `nvidia-smi` framebuffer counter behavior on physical **NVIDIA DGX Spark (`GB10`)** Linux `aarch64` unified-memory hardware, motivating generic unified-memory preflight sizing in `solokv serve`. [PR #5](https://github.com/Alexios-M/SoloKV/pull/5) |
 
 ---
 

@@ -4,6 +4,7 @@
 #include "solokv-delos.h"
 
 #include "gguf.h"
+#include "llama-arch.h"
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-model-loader.h"
@@ -86,9 +87,6 @@ ggml_type llama_solokv_weights::kv_type_v() const {
 }
 
 bool llama_solokv_weights::try_load_embedded(llama_model & model, llama_model_loader & ml) {
-    if (model.arch != LLM_ARCH_QWEN4EXP) {
-        return false;
-    }
     const int64_t kv_ver = gguf_find_key(ml.metadata, "solokv.version");
     if (kv_ver < 0) {
         return false;
@@ -173,6 +171,14 @@ bool llama_solokv_weights::try_load_embedded(llama_model & model, llama_model_lo
         d_v[l] = load_emb_tensor(format("solokv.fa.%u.d_v", l), (int64_t) d_abs, D_kv);
     }
 
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_WARN("[SoloKV-ggml] WARNING: embedded solokv.* projections detected, but architecture '%s' is not wired in this llama.cpp build yet (currently wired: qwen4exp, covering Qwen4 / Qwen3.8-Flash-Next and fine-tunes); falling back to standard multi-layer KV.\n",
+            llm_arch_name(model.arch));
+        enabled = false;
+        from_embedded = true;
+        return false;
+    }
+
     if (solokv_disabled_by_env()) {
         LLAMA_LOG_INFO("[SoloKV-ggml] embedded projections detected but SOLOKV_DISABLE=1 is set; running standard baseline KV.\n");
         enabled = false;
@@ -188,15 +194,17 @@ bool llama_solokv_weights::try_load_embedded(llama_model & model, llama_model_lo
 }
 
 bool llama_solokv_weights::try_load_sidecar(llama_model & model, const char * path_override) {
-    if (model.arch != LLM_ARCH_QWEN4EXP) {
-        return false;
-    }
     if (solokv_disabled_by_env()) {
         return false;
     }
     const char * env_path = (path_override && path_override[0] != '\0') ? path_override : std::getenv("SOLOKV_CACHES");
     if (env_path == nullptr || env_path[0] == '\0') {
         return enabled;
+    }
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        LLAMA_LOG_WARN("[SoloKV-ggml] WARNING: --solokv-caches / SOLOKV_CACHES ('%s') specified, but architecture '%s' is not wired in this llama.cpp build yet (currently wired: qwen4exp, covering Qwen4 / Qwen3.8-Flash-Next and fine-tunes); ignoring sidecar and falling back to standard multi-layer KV.\n",
+            env_path, llm_arch_name(model.arch));
+        return false;
     }
 
     // Sidecar overrides any embedded projections if explicitly specified

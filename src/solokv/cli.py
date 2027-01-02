@@ -330,6 +330,22 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     tok = AutoTokenizer.from_pretrained(model_arg, trust_remote_code=True)
     bb = SoloKVBackbone.from_pretrained(model_arg, device=dev, trust_remote_code=True, drop_vision_tower=True)
     bb.model_id = sanitize_model_id(model_arg)
+    mtype = str(getattr(bb.tcfg, "model_type", "") or getattr(bb.hf_model.config, "model_type", "") or "").lower()
+    if not bb.is_hybrid and bb.L_fa >= 16 and not args.calibrate:
+        print(
+            f"[SoloKV Warning] Pure-rotary dense model ({bb.L_fa} full-attention layers) detected without --calibrate: "
+            "closed-form single-slot extraction can accumulate cross-layer query drift; adding --calibrate is strongly recommended.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if mtype not in ("qwen4_moe", "qwen4_exp"):
+        print(
+            f"[SoloKV Warning] Unverified architecture `{mtype or type(bb.hf_model).__name__}`: custom projection extraction is allowed "
+            "and runs directly in SoloKVEngine (PyTorch/Triton), while built-in vLLM/llama.cpp paged backends currently wire "
+            "qwen4_moe/qwen4exp only — please verify downstream quality before production use.",
+            file=sys.stderr,
+            flush=True,
+        )
 
     n_seqs, seq_len = int(args.num_seqs), int(args.seq_len)
     if corpus_arg and Path(corpus_arg).exists():
@@ -441,8 +457,23 @@ def _cmd_export_gguf(args: argparse.Namespace) -> int:
 
 
 def _cmd_embed_gguf(args: argparse.Namespace) -> int:
-    from .gguf_export import embed_solokv_into_gguf
+    import struct
+    from .gguf_export import _parse_gguf_v3_layout, embed_solokv_into_gguf
 
+    _, kv_b, _, _ = _parse_gguf_v3_layout(Path(args.base_gguf))
+    base_arch = ""
+    for k, vt, rv in kv_b:
+        if k == "general.architecture" and vt == 8 and len(rv) >= 8:
+            (slen,) = struct.unpack("<Q", rv[:8])
+            base_arch = rv[8 : 8 + slen].decode("utf-8", errors="ignore")
+            break
+    if base_arch and base_arch != "qwen4exp":
+        print(
+            f"[SoloKV Warning] Base GGUF architecture is `{base_arch}` (not `qwen4exp`): embedding is allowed for custom engine ports, "
+            "but SoloKV's prebuilt llama.cpp binaries currently wire `qwen4exp` only and will fall back to standard multi-layer KV.",
+            file=sys.stderr,
+            flush=True,
+        )
     out_p = embed_solokv_into_gguf(args.base_gguf, args.solokv_tier, args.output, dtype=args.dtype)
     mb = out_p.stat().st_size / (1024 * 1024)
     print(f"[SoloKV embed-gguf] Wrote {out_p} ({mb:.2f} MB)", flush=True)

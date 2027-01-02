@@ -1959,6 +1959,12 @@ def _solokv_active(vllm_config: Any) -> bool:
                     raise RuntimeError(msg)
             elif disc_errors:
                 _log(f"cache lookup skipped ({'; '.join(disc_errors)}); running plain vLLM.")
+    elif expects_solokv:
+        mtype = getattr(getattr(model_cfg, "hf_text_config", None), "model_type", None) or getattr(hf_cfg, "model_type", None) or "unknown"
+        _log(
+            f"WARNING: SoloKV caches specified for unverified vLLM architecture `{mtype}` "
+            f"(currently wired paged adapters: {ADAPTERS.names()}); falling back to standard multi-layer KV."
+        )
     _ACTIVE_STATE["active_for"] = (key, active)
     return active
 

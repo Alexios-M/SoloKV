@@ -7,14 +7,14 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _LAZY: dict[str, str] = {
     "SoloKVBackbone": ".backbone",
     "calibrate_solokv_codec": ".calibrate",
     "SoloKVCodec": ".codec",
     "fit_solokv_codec": ".codec",
-    "sanitize_model_id": ".codec",
+    "sanitize_model_id": ".plan",
     "SoloKVEngine": ".engine",
     "mount_solokv": ".engine",
     "export_safetensors_to_gguf": ".gguf_export",

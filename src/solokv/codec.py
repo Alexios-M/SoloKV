@@ -25,34 +25,7 @@ from safetensors.torch import save_file
 
 from .backbone import SoloKVBackbone
 from .kernels import normalize_quant_mode, resolve_slice_quants
-
-_HF_CACHE_RE = re.compile(r"models--([^/\\]+?)--([^/\\]+)")
-_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*/[\w.\-]+$")
-
-
-def sanitize_model_id(model_id: str | Path | None) -> str:
-    """Returns a portable model id: `org/repo` for hub ids, the folder name for local paths.
-
-    Never returns absolute paths such as `/content/...` or `E:\\...` (they leak into published headers).
-    HF cache paths (`.../models--org--repo/snapshots/<sha>`) map back to `org/repo`.
-    """
-    if model_id is None:
-        return ""
-    s = str(model_id).strip()
-    if not s:
-        return ""
-    norm = s.replace("\\", "/")
-    m = _HF_CACHE_RE.search(norm)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}"
-    is_drive = len(norm) > 1 and norm[1] == ":" and norm[0].isalpha()
-    looks_path = is_drive or norm.startswith(("/", "~", "./", "../")) or norm in (".", "..")
-    if not looks_path and _REPO_ID_RE.match(norm) and not Path(s).exists():
-        return norm
-    name = [p for p in norm.rstrip("/").split("/") if p and p not in (".", "..")]
-    if not name:
-        return Path(s).resolve().name
-    return name[-1] if not (is_drive and len(name) == 1) else ""
+from .plan import sanitize_model_id
 
 
 def _package_version() -> str:

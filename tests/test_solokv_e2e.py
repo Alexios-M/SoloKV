@@ -1376,7 +1376,66 @@ def run_all_tests() -> None:
         import struct as _st9
         assert _st9.unpack("<I", kv_e_map["split.tensors.count"][1])[0] == 100 + len(tens_s)
         assert len(tens_e) == 1 + len(tens_s)
-    print("  -> GGUF export/embed, split.tensors.count update, Qwen3.8-Flash-Next TP planner & CLI aliases ALL PASSED.", flush=True)
+
+        # v0.3.1: Re-embedding tier swap on an already-embedded split GGUF + torch-free subprocess export
+        st_fp8_path = groot / "solokv_fp8.safetensors"
+        codec_fp8_tmp = SoloKVCodec.from_safetensors(st_path, override_tier="fp8")
+        codec_fp8_tmp.save_safetensors(st_fp8_path)
+        reemb_gguf = embed_solokv_into_gguf(emb_gguf, st_fp8_path, groot / "reembedded-00001-of-00004.gguf")
+        _, kv_re, tens_re, _ = _parse_gguf_v3_layout(reemb_gguf)
+        kv_re_map = {k: (vt, rv) for k, vt, rv in kv_re}
+        assert _st9.unpack("<I", kv_re_map["split.tensors.count"][1])[0] == 100 + len(tens_s)
+        assert len(tens_re) == 1 + len(tens_s)
+        assert reemb_gguf.stat().st_size == emb_gguf.stat().st_size
+
+        import subprocess as _sp9
+        no_torch_code = (
+            "import sys; sys.modules['torch'] = None; "
+            "from solokv.gguf_export import export_safetensors_to_gguf; "
+            f"p = export_safetensors_to_gguf(r'{st_path}', r'{groot / 'notorch.gguf'}'); "
+            "assert p.exists() and p.stat().st_size > 0"
+        )
+        r_nt = _sp9.run(
+            [sys.executable, "-c", no_torch_code],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+            capture_output=True,
+            text=True,
+        )
+        assert r_nt.returncode == 0, f"Torch-free GGUF export failed: {r_nt.stderr}"
+        assert (groot / "notorch.gguf").read_bytes() == sc_path.read_bytes(), "Torch-free GGUF bytes drifted"
+
+        # Non-qwen4exp embed-gguf allowed with stderr risk warning
+        from solokv.cli import _cmd_embed_gguf as _ceg9
+        llama_gguf = groot / "dummy-llama.gguf"
+        _write_gguf_v3(
+            llama_gguf,
+            [("str", "general.architecture", "llama")],
+            [("dummy.weight", np.zeros((4, 8), dtype=np.float16), _GGML_TYPE_F16)],
+        )
+        warn_buf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(warn_buf):
+            rc_eg = _ceg9(p9.parse_args(["embed-gguf", str(llama_gguf), str(sc_path), "-o", str(groot / "out-llama.gguf")]))
+        assert rc_eg == 0 and "[SoloKV Warning]" in warn_buf.getvalue() and (groot / "out-llama.gguf").exists()
+
+    # v0.3.1: Generic Unified Memory (UMA / DGX Spark GB10) preflight checks
+    from solokv.plan import _parse_nvidia_smi_line as _pns9
+    assert _pns9("[N/A], [N/A], NVIDIA GB10") == (None, None, "NVIDIA GB10")
+    assert _pns9("Not Supported, Not Supported, NVIDIA Grace Hopper") == (None, None, "NVIDIA Grace Hopper")
+    hw_gb10 = _HW9(
+        gpu_free_gib=115.0, gpu_total_gib=121.69, ram_avail_gib=115.0,
+        gpu_name="NVIDIA GB10", unified_memory=True, ram_total_gib=121.69,
+    )
+    sp_gb10 = _ps9("solokv/Qwen4-35B-A3B-SoloKV-FP8", hw=hw_gb10, mtp=True)
+    assert sp_gb10.profile == "full" and sp_gb10.mtp_enabled is True
+    assert any("Unified-memory GPU" in w for w in sp_gb10.warnings), sp_gb10.warnings
+    assert sp_gb10.measured["budget_gib"] <= 115.0 - 21.30 - 2.0 + 0.05
+    try:
+        _ps9("solokv/Qwen3.8-Flash-Next-SoloKV-FP8", hw=hw_gb10, allow_offload=True)
+        raise AssertionError("Oversized 125B FP8 on 121 GiB UMA must not double-count CPU offload")
+    except sp.InsufficientMemoryError as exc_uma:
+        assert "unified system memory" in str(exc_uma)
+    print("  -> GGUF export/embed (incl. zero-torch & re-embed), UMA GB10 planner, Qwen3.8-Flash-Next TP planner & CLI aliases ALL PASSED.", flush=True)
 
     print("\n[ALL 9/9 SOLOKV END-TO-END & REGRESSION TESTS PASSED 100%]", flush=True)
 

@@ -54,6 +54,33 @@ QWEN3_8_FLASH_NEXT_WEIGHTS: dict[str, tuple[float, float]] = {
 }
 OFFICIAL_NAME_RE = re.compile(r"qwen4-35b-a3b", re.IGNORECASE)
 FLASH_NEXT_NAME_RE = re.compile(r"qwen3\.8-flash-next", re.IGNORECASE)
+_HF_CACHE_RE = re.compile(r"models--([^/\\]+?)--([^/\\]+)")
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*/[\w.\-]+$")
+
+
+def sanitize_model_id(model_id: str | Path | None) -> str:
+    """Returns a portable model id: `org/repo` for hub ids, the folder name for local paths.
+
+    Never returns absolute paths such as `/content/...` or `E:\\...` (they leak into published headers).
+    HF cache paths (`.../models--org--repo/snapshots/<sha>`) map back to `org/repo`.
+    """
+    if model_id is None:
+        return ""
+    s = str(model_id).strip()
+    if not s:
+        return ""
+    norm = s.replace("\\", "/")
+    m = _HF_CACHE_RE.search(norm)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    is_drive = len(norm) > 1 and norm[1] == ":" and norm[0].isalpha()
+    looks_path = is_drive or norm.startswith(("/", "~", "./", "../")) or norm in (".", "..")
+    if not looks_path and _REPO_ID_RE.match(norm) and not Path(s).exists():
+        return norm
+    name = [p for p in norm.rstrip("/").split("/") if p and p not in (".", "..")]
+    if not name:
+        return Path(s).resolve().name
+    return name[-1] if not (is_drive and len(name) == 1) else ""
 
 ACTIVATION_GIB: dict[str, float] = {"full": 1.3, "lean": 1.1, "eager": 1.1, "offload": 1.1}
 GRAPH_GIB: dict[str, float] = {"full": 1.58, "lean": 0.22, "eager": 0.0, "offload": 0.22}
@@ -90,6 +117,8 @@ class Hardware:
     gpu_name: str = ""
     gpu_real_total_gib: float | None = None
     vram_cap_gib: float | None = None
+    unified_memory: bool = False
+    ram_total_gib: float | None = None
 
     def __post_init__(self) -> None:
         if self.gpu_real_total_gib is None:
@@ -182,6 +211,23 @@ def _is_wsl() -> bool:
         return False
 
 
+def _parse_nvidia_smi_line(line: str) -> tuple[float | None, float | None, str]:
+    """Parses one `memory.free, memory.total, name` CSV row, preserving `name` on UMA `[N/A]` outputs."""
+    parts = [p.strip() for p in line.strip().split(",", 2)]
+    if len(parts) < 2:
+        return None, None, ""
+    name = parts[2] if len(parts) > 2 else ""
+    try:
+        free_gib: float | None = float(parts[0]) / 1024.0
+    except ValueError:
+        free_gib = None
+    try:
+        total_gib: float | None = float(parts[1]) / 1024.0
+    except ValueError:
+        total_gib = None
+    return free_gib, total_gib, name
+
+
 def _query_nvidia_smi() -> tuple[float | None, float | None, str]:
     exe = shutil.which("nvidia-smi")
     if exe is None and Path("/usr/lib/wsl/lib/nvidia-smi").exists():
@@ -197,16 +243,10 @@ def _query_nvidia_smi() -> tuple[float | None, float | None, str]:
         return None, None, ""
     if r.returncode != 0 or not r.stdout.strip():
         return None, None, ""
-    first = r.stdout.strip().splitlines()[0]
-    parts = [p.strip() for p in first.split(",")]
-    try:
-        free_mib, total_mib = float(parts[0]), float(parts[1])
-    except (IndexError, ValueError):
-        return None, None, ""
-    return free_mib / 1024.0, total_mib / 1024.0, (parts[2] if len(parts) > 2 else "")
+    return _parse_nvidia_smi_line(r.stdout.strip().splitlines()[0])
 
 
-def _query_ram_avail_gib() -> float | None:
+def _query_ram_info_gib() -> tuple[float | None, float | None]:
     if sys.platform == "win32":
         try:
             import ctypes
@@ -223,35 +263,51 @@ def _query_ram_avail_gib() -> float | None:
             st = _MemStatusEx()
             st.dwLength = ctypes.sizeof(_MemStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):  # type: ignore[attr-defined]
-                return st.ullAvailPhys / GiB
+                return st.ullAvailPhys / GiB, st.ullTotalPhys / GiB
         except Exception:
-            return None
-        return None
+            return None, None
+        return None, None
+    avail_gib: float | None = None
+    total_gib: float | None = None
     try:
         for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("MemAvailable:"):
-                return float(line.split()[1]) * 1024.0 / GiB
+                avail_gib = float(line.split()[1]) * 1024.0 / GiB
+            elif line.startswith("MemTotal:"):
+                total_gib = float(line.split()[1]) * 1024.0 / GiB
     except (OSError, ValueError, IndexError):
-        return None
-    return None
+        pass
+    return avail_gib, total_gib
+
+
+def _query_ram_avail_gib() -> float | None:
+    return _query_ram_info_gib()[0]
 
 
 def probe_hardware() -> Hardware:
     """Measures free/total VRAM and available host RAM without importing torch."""
     free, real_total, name = _query_nvidia_smi()
+    ram, ram_total = _query_ram_info_gib()
+    rcap = _env_float("SOLOKV_RAM_CAP_GIB")
+    if rcap is not None:
+        ram = rcap if ram is None else min(ram, rcap)
+        if ram_total is not None:
+            ram_total = min(ram_total, rcap)
+    unified = False
+    if name and (free is None or real_total is None) and ram is not None:
+        unified = True
+        real_total = max(ram, ram_total) if ram_total is not None else ram
+        free = ram
     vcap = _env_float("SOLOKV_VRAM_CAP_GIB")
     total = real_total
     if vcap is not None:
         total = vcap if real_total is None else min(real_total, vcap)
         free = vcap if free is None else min(free, vcap)
-    ram = _query_ram_avail_gib()
-    rcap = _env_float("SOLOKV_RAM_CAP_GIB")
-    if rcap is not None:
-        ram = rcap if ram is None else min(ram, rcap)
     return Hardware(
         gpu_free_gib=free, gpu_total_gib=total, ram_avail_gib=ram,
         is_wsl=_is_wsl(), is_windows=(sys.platform == "win32"), gpu_name=name,
         gpu_real_total_gib=real_total, vram_cap_gib=vcap,
+        unified_memory=unified, ram_total_gib=ram_total,
     )
 
 
@@ -565,14 +621,29 @@ def plan_serve(
     per_gpu_w = (info.gpu_weight_gib / float(tp)) if (info.gpu_weight_gib is not None and tp > 1) else info.gpu_weight_gib
     measured = {
         "gpu_free_gib": hw.gpu_free_gib, "gpu_total_gib": hw.gpu_total_gib, "ram_avail_gib": hw.ram_avail_gib,
-        "gpu_weight_gib": per_gpu_w, "cpu_weight_gib": info.cpu_weight_gib, "weights_source": info.source, "tp_size": tp,
+        "gpu_weight_gib": per_gpu_w, "cpu_weight_gib": info.cpu_weight_gib, "weights_source": info.source,
+        "tp_size": tp, "unified_memory": hw.unified_memory,
     }
 
     if hw.gpu_free_gib is None or hw.gpu_total_gib is None:
-        raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib, "no NVIDIA GPU detected (`nvidia-smi` failed).", False)
+        reason = (
+            f"GPU `{hw.gpu_name}` reported unavailable VRAM counters and host memory could not be probed."
+            if hw.gpu_name
+            else "no NVIDIA GPU detected (`nvidia-smi` failed)."
+        )
+        raise _refusal(hw, info, per_gpu_w or 0.0, info.cpu_weight_gib, reason, False)
 
     real_total = hw.gpu_real_total_gib or hw.gpu_total_gib
-    util = compute_util(hw.gpu_free_gib, hw.gpu_total_gib, real_total_gib=real_total, vram_cap_gib=hw.vram_cap_gib)
+    uma_warns: list[str] = []
+    eff_gpu_free = hw.gpu_free_gib
+    if hw.unified_memory:
+        uma_reserve = info.cpu_weight_gib + RAM_MARGIN_GIB
+        eff_gpu_free = max(0.0, hw.gpu_free_gib - uma_reserve)
+        uma_warns.append(
+            f"Unified-memory GPU (`{hw.gpu_name or 'UMA'}`): sizing vLLM budget from shared system memory "
+            f"after reserving {uma_reserve:.2f} GiB for CPU-resident weights and OS headroom."
+        )
+    util = compute_util(eff_gpu_free, hw.gpu_total_gib, real_total_gib=real_total, vram_cap_gib=hw.vram_cap_gib)
     budget = util * real_total
     if hw.vram_cap_gib is not None:
         budget = min(budget, hw.vram_cap_gib)
@@ -597,7 +668,8 @@ def plan_serve(
 
     if per_gpu_w is None:
         return _plan("full", target_len, [], warn=[
-            f"Unknown weight size for `{model}`: skipping the fit check and letting vLLM profile memory."
+            *uma_warns,
+            f"Unknown weight size for `{model}`: skipping the fit check and letting vLLM profile memory.",
         ], mtp_on=bool(mtp))
 
     ram = hw.ram_avail_gib
@@ -647,23 +719,30 @@ def plan_serve(
         return None
 
     if mtp:
-        sp_mtp = _try_pure_vram(per_gpu_w + MTP_WEIGHT_GIB, mtp_on=True)
+        sp_mtp = _try_pure_vram(per_gpu_w + MTP_WEIGHT_GIB, mtp_on=True, extra_warn=uma_warns)
         if sp_mtp is not None:
             return sp_mtp
         sp_nomtp = _try_pure_vram(
             per_gpu_w,
             mtp_on=False,
-            extra_warn=["Disabled --mtp on this GPU so main weights + KV cache fit in VRAM (~2.1 GiB saved)."],
+            extra_warn=[*uma_warns, "Disabled --mtp on this GPU so main weights + KV cache fit in VRAM (~2.1 GiB saved)."],
         )
         if sp_nomtp is not None:
             return sp_nomtp
     else:
-        sp_pure = _try_pure_vram(per_gpu_w, mtp_on=False)
+        sp_pure = _try_pure_vram(per_gpu_w, mtp_on=False, extra_warn=uma_warns)
         if sp_pure is not None:
             return sp_pure
 
     offload_len = forced_len or MIN_AUTO_LEN
     kv_min = KV_FACTOR * row * FIT_MARGIN * offload_len / GiB
+    need_vram = per_gpu_w + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"] + kv_min
+    if hw.unified_memory:
+        raise _refusal(
+            hw, info, need_vram, need_ram + need_vram - RAM_MARGIN_GIB,
+            f"unified system memory on `{hw.gpu_name or 'UMA'}` cannot hold both GPU/CPU weights and KV cache (CPU offload shares the same pool).",
+            False,
+        )
     offload_ok = allow_offload or cpu_offload_gib is not None or os.environ.get("SOLOKV_AUTO_OFFLOAD") == "1"
     if cpu_offload_gib is not None:
         offload = float(cpu_offload_gib)
@@ -671,7 +750,6 @@ def plan_serve(
         offload = per_gpu_w - (hw.gpu_free_gib - 1.5 - kv_min) + 0.5
         offload = math.ceil(max(0.5, offload) * 2.0) / 2.0
     need_ram_off = info.cpu_weight_gib + offload + OFFLOAD_RAM_MARGIN_GIB
-    need_vram = per_gpu_w + ACTIVATION_GIB["lean"] + GRAPH_GIB["lean"] + kv_min
     if offload_ok:
         if ram is not None and ram < need_ram_off:
             raise _refusal(hw, info, need_vram - offload, need_ram_off,

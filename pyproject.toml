@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solokv"
-version = "0.3.0"
+version = "0.3.1"
 description = "Official DELOS cross-layer shared KV caching library and inference runtime: one shared paged KV cache across attention layers for frozen pretrained LLMs."
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,6 +16,7 @@ authors = [
 keywords = ["llm", "kv-cache", "qwen4", "qwen3.8", "vllm", "gguf", "llama.cpp", "inference", "triton", "moe", "vram"]
 # No torch here: the Windows shim and `solokv serve` preflight stay light (no CPU-torch trap).
 dependencies = [
+  "numpy>=1.24",
   "safetensors>=0.4.3",
   "huggingface_hub>=0.34",
 ]

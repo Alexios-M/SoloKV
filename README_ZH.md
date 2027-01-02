@@ -15,6 +15,7 @@
   <a href="#实测数据">实测数据</a> ·
   <a href="#社区生态与硬件实测">社区生态</a> ·
   <a href="#架构支持与社区贡献">架构支持</a> ·
+  <a href="#社区贡献者">社区贡献者</a> ·
   <a href="#引用说明">引用说明</a>
 </p>
 
@@ -209,7 +210,7 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 | 推理引擎 / 后端 | 测试硬件与系统 | 模型与挂载档位 | 实测上下文与内存收益 | 社区作者与报告 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Basalt**（`qwen4exp` Blackwell CUDA，社区实验移植） | Windows 11 · RTX 5080 16 GB + 64 GB 内存 | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K（512K）满上下文跑通** · 两轮密码召回全通过 · 进程工作集内存 **`28.58 GiB → 18.00 GiB`（直降 `10.59 GiB`）** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
-| **Radiance / Brilliance**（`qwen4exp` AMD ROCm/HIP，社区实验移植） | Windows 11 · AMD RX 7900 XT 20 GB（`gfx1100`，ROCm 10.2） | `Qwen4-35B-A3B` + `SoloKV-INT4`（原生支持全部四档） | **500K 上下文解码达 `114.8 tok/s`**（接近原生 4-bit KV 的 `122.4 tok/s`）· 30K/500K A/B 与 5/5 `ctest` 通过 | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
+| **Radiance / Brilliance**（`qwen4exp` AMD ROCm/HIP） | Windows 11 · AMD RX 7900 XT 20 GB（`gfx1100`）与 R9700（`gfx1201`） | `Qwen4-35B-A3B` + `SoloKV-INT4`（原生支持全部四档） | **500K 上下文解码达 `114.8 tok/s`**（接近原生 4-bit KV 的 `122.4 tok/s`）· 5/5 `ctest` 通过 · 已由上游手工合入 RDNA 3 与 RDNA 4 分支（8K–512K 召回验证通过） | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
 
 欢迎社区开发者通过 GitHub Issue 分享面向 `llama.cpp`、`SGLang`、`Basalt`、AMD ROCm/HIP 及 Apple Silicon 的第三方引擎适配与各显卡实测报告。
 
@@ -229,6 +230,18 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 欢迎通过 GitHub Issue 提交硬件实测报告、新模型适配需求，或分享面向 vLLM、SGLang、llama.cpp、Strata、Basalt、ROCm/HIP、MLX 等引擎的独立社区移植与衍生仓库（将第一时间收录展示至上方「社区生态」列表）。在项目早期核心架构快速迭代阶段，SoloKV 主仓库暂由作者本人独立维护以保持底层设计与代码溯源统一，待后续阶段再逐步开放社区协同维护与直接 PR 合入。面向开发者与 AI 编程助手（Claude Code / Cursor / Codex）构建独立移植的跨架构、跨引擎通用规范与黄金对拍脚本详见 [`docs/PORTING_GUIDE.md`](docs/PORTING_GUIDE.md)、[`AGENTS.md`](AGENTS.md) 与 [`scripts/verify_reference.py`](scripts/verify_reference.py)。更多主流开源模型的 SoloKV 官方原生版本正在持续推进中。
 
 如有学术交流、自定义模型适配或生产环境部署咨询，欢迎通过 GitHub Issue 或邮件联系 [solokv.ai@outlook.com](mailto:solokv.ai@outlook.com)。如果愿意支持项目持续推进更多模型架构校准与开源算力开销，也欢迎通过 [爱发电（1024M）](https://ifdian.net/a/1024M) 赞助支持。
+
+---
+
+## 社区贡献者
+
+感谢所有为 SoloKV 社区生态贡献第三方引擎移植、跨厂商显卡实测与硬件平台诊断的开发者：
+
+| 贡献者 | 贡献内容 |
+| :---: | :--- |
+| <a href="https://github.com/CarlosLiu-1"><img src="https://github.com/CarlosLiu-1.png?size=80" width="40" height="40" alt=""><br>CarlosLiu-1</a> | 完成 **Basalt**（`qwen4exp` Blackwell CUDA）SoloKV 社区实验集成，并在 Windows 11 + RTX 5080 16 GB 平台上分享了完整的 512K（`509K` Token）A/B 配对实测与内存占用报告（工作集内存 `28.58 → 18.00 GiB`）。[Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
+| <a href="https://github.com/a935027590"><img src="https://github.com/a935027590.png?size=80" width="40" height="40" alt=""><br>a935027590</a> | 在 Windows 11 + AMD RX 7900 XT 20 GB（`gfx1100` ROCm/HIP）上完成 **Radiance / Brilliance** 四档（`BF16`、`FP8`、`INT4`、`Extreme`）完整移植，通过 5/5 黄金数值对拍与 30K/500K 长上下文召回测试（现已由上游 [Brilliance](https://github.com/adamczhang/Brilliance) 手工合入 RDNA 3 `gfx1100` 与 RDNA 4 `gfx1201` 分支）。[Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [Brilliance PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
+| <a href="https://github.com/chiparon"><img src="https://github.com/chiparon.png?size=80" width="40" height="40" alt=""><br>chiparon</a> | 在物理 **NVIDIA DGX Spark（`GB10`）** Linux `aarch64` 统一内存硬件上定位并反馈了 `nvidia-smi` 显存计数器返回 `[N/A]` 的预检问题，推动了 `solokv serve` 通用统一内存池预检规划支持。[PR #5](https://github.com/Alexios-M/SoloKV/pull/5) |
 
 ---
 
