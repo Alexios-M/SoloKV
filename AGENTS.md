@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Operational reference for developers and AI coding agents working on **SoloKV** — the reference library and runtime for ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** (`DOI: 10.5281/zenodo.25782297`).
+Operational reference for developers and AI coding agents working on **SoloKV** — the official library and inference runtime for ***SoloKV: Depth-Independent KV Caching for Pretrained Language Models*** (`DOI: 10.5281/zenodo.25897010`).
 
 SoloKV stores cross-layer shared-KV subspace projections inside standard public container formats (`.safetensors` with `format = "solokv_v2"` header metadata, and `.gguf` v3 with `solokv.*` metadata/tensors) so any Python, C++, CUDA, ROCm/HIP, Metal/MLX, or Rust inference engine can mount the same calibrated projections without modifying base model weights.
 
@@ -56,4 +56,5 @@ Before writing or reviewing a port (e.g., `Strata`, `SGLang`, `llama.cpp`, `MLX`
    - Load-time column/row permutation when the target engine uses interleaved (`[2i, 2i+1]`) rather than NeoX half-split (`[0..d/2, d/2..d]`) RoPE pairing;
    - Pre-RoPE key interception (after `k_norm`, before positional rotation), `FP32` cross-layer staging accumulation, and native per-layer KV buffer reclamation.
 2. **Verify against [`scripts/verify_reference.py`](scripts/verify_reference.py) before running full 30B–125B checkpoints.** Every port must pass numerical parity at short and long positions (`pos = 0`, `4096`, `65536`) and pass the tiered end-to-end evaluation protocol in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
-3. **Keep core dependencies lightweight.** Do not add `torch` or CUDA-only packages to `[project.dependencies]` in `pyproject.toml`; `torch` belongs strictly under `[project.optional-dependencies]` (`fit` / `vllm`) so preflight planning and CLI forwarding work in minimal environments.
+3. **Preserve canonical container compatibility & CLI naming in external ports.** External runtimes should load standard `solokv_v2` `.safetensors` or `solokv.*` `.gguf` projections directly (avoiding custom closed binary repacking so users can mount official `solokv/*` weights out of the box), expose canonical `--solokv` / `--solokv-caches` CLI flags and `SOLOKV_DISABLE=1`, and retain [`NOTICE`](NOTICE) attribution per Apache-2.0.
+4. **Keep core dependencies lightweight.** Do not add `torch` or CUDA-only packages to `[project.dependencies]` in `pyproject.toml`; `torch` belongs strictly under `[project.optional-dependencies]` (`fit` / `vllm`) so preflight planning and CLI forwarding work in minimal environments.

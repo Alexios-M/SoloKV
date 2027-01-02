@@ -4,7 +4,7 @@ This document details the throughput, single-GPU capacity, long-context retrieva
 
 **Tiered Evaluation Protocol**: Full downstream task suites (`GSM8K`, `HumanEval`, and multi-depth `8K–256K` NIAH matrices) establish cross-scale architectural baselines on anchor models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` 125B-A5B); subsequent routine model adaptations report standardized fast-verification metrics (`PPL / KLD` fidelity, long-context passkey check, and physical KV footprint).
 
-For the complete algorithmic formulation and theoretical analysis, please refer to ***DELOS: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)).
+For the complete algorithmic formulation and theoretical analysis, please refer to ***SoloKV: Depth-Independent KV Caching for Pretrained Language Models*** ([DOI: 10.5281/zenodo.25897010](https://doi.org/10.5281/zenodo.25897010)).
 
 ---
 
@@ -117,7 +117,7 @@ SoloKV v0.4 introduces three mathematically lossless ($A(BC) = (AB)C$, cosine si
 
 ### 6.1 Native `llama.cpp` / GGML Matrix-Absorbed Decode & Zero-Overhead Cold Prefill
 
-Measured on `Qwen4-35B-A3B` exact QSA attention dimensions (`H=16, G=2, hd=256, d_rot=64, d_nope=192, d_abs=1024, top_k=4096`) comparing `SOLOKV_DISABLE=1` native multi-layer KV against SoloKV embedded GGUF (`Path A` cold-prefill native FlashAttention when `!has_hist`, pre-packed single-GEMM `e_kv_abs` / `d_knope_v`, and `Path C` DELOS matrix-absorbed latent decode for `S <= 16` across CUDA, Vulkan, Metal, ROCm/HIP, SYCL, and CPU):
+Measured on `Qwen4-35B-A3B` exact QSA attention dimensions (`H=16, G=2, hd=256, d_rot=64, d_nope=192, d_abs=1024, top_k=4096`) comparing `SOLOKV_DISABLE=1` native multi-layer KV against SoloKV embedded GGUF (`Path A` cold-prefill native FlashAttention when `!has_hist`, pre-packed single-GEMM `e_kv_abs` / `d_knope_v`, and `Path C` matrix-absorbed latent decode for `S <= 16` across CUDA, Vulkan, Metal, ROCm/HIP, SYCL, and CPU):
 
 | Execution Stage | Native Multi-Layer KV (`SOLOKV_DISABLE=1`) | SoloKV v0.4 Shared Single-Slot | Relative Speed / Overhead |
 | :--- | :---: | :---: | :---: |

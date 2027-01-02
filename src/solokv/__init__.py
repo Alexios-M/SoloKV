@@ -1,4 +1,4 @@
-"""SoloKV: official DELOS cross-layer shared KV caching library and inference runtime.
+"""SoloKV: depth-independent cross-layer shared KV caching library and inference runtime.
 
 Imports are lazy so `solokv serve` (and the vLLM plugin entrypoint) start without importing torch.
 """

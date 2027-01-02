@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic Golden Reference Generator & Numerical Verifier for SoloKV Ports.
 
-Covers universal SoloKV / DELOS architectural branches without requiring large model downloads:
+Covers universal SoloKV architectural branches without requiring large model downloads:
   1. Partial-RoPE GQA (`0 < d_rot < hd`, e.g. Qwen4 / Qwen3.8 / DeepSeek-style hybrid backbones)
   2. Full-RoPE GQA    (`d_rot == hd`, `d_nope == 0`, e.g. Llama / Qwen3 dense-style backbones)
   3. All 4 tiers (`bf16`, `fp8`, `int4`, `extreme`) + 16-byte aligned paged row pack/unpack

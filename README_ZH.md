@@ -20,7 +20,7 @@
 </p>
 
 <p>
-  <a href="https://doi.org/10.5281/zenodo.25782297"><img src="https://img.shields.io/badge/Paper-DELOS-1f2937?style=flat-square" alt="Paper"></a>
+  <a href="https://doi.org/10.5281/zenodo.25897010"><img src="https://img.shields.io/badge/Paper-Preprint-1f2937?style=flat-square" alt="Paper"></a>
   <a href="https://modelscope.cn/profile/MyagentGPT"><img src="https://img.shields.io/badge/ModelScope-MyagentGPT-4f46e5?style=flat-square" alt="ModelScope"></a>
   <a href="https://huggingface.co/solokv"><img src="https://img.shields.io/badge/Hugging%20Face-solokv-f59e0b?style=flat-square" alt="Hugging Face"></a>
   <a href="https://github.com/vllm-project/vllm"><img src="https://img.shields.io/badge/vLLM-%E2%89%A5%200.36-2563eb?style=flat-square" alt="vLLM"></a>
@@ -39,7 +39,7 @@
 
 在本地或单卡服务器上用 `Qwen4-35B-A3B`、`Qwen3.8-Flash-Next`（`125B-A5B`）跑长上下文编程 Agent 与多会话并发时，真正先把显卡撑爆的往往不是模型权重，而是 **KV 缓存**：每一层注意力都要各自独立存一份全历史 K/V（1M 上下文高达 `20–24 GB`），直接挤占 MoE 专家常驻显存，导致 8–32 GB 消费级显卡早早爆显存（OOM）或被迫频繁走 PCIe 换页掉速。
 
-**SoloKV** 是我们 **DELOS** 论文（***DELOS: Depth-Independent KV Caching for Pretrained Language Models***，[DOI: 10.5281/zenodo.25782297](https://doi.org/10.5281/zenodo.25782297)）的官方开源通用缓存库与推理运行时。不同于逐层独立做低比特量化或重训模型主干，SoloKV 直接在**完全冻结**的原版权重上拟合一层极轻量的跨层线性编解码投影（单档仅 `~65–81 MB`），从第 1 个 Token 起就把全模型 10–12 层注意力 KV 合并进**唯一一份全局物理共享缓存**（1M 上下文仅占 **`1.15 GB`（20× INT4）或 `0.56 GB`（40× Extreme）**）——**不改原模型任何权重、不做滑动窗口丢弃、100% 保留全部历史上下文**。
+**SoloKV** 是论文 [***SoloKV: Depth-Independent KV Caching for Pretrained Language Models***](https://doi.org/10.5281/zenodo.25897010)（[DOI: 10.5281/zenodo.25897010](https://doi.org/10.5281/zenodo.25897010)）的官方开源深度无关 KV 缓存库与推理运行时。不同于逐层独立做低比特量化或重训模型主干，SoloKV 直接在**完全冻结**的原版权重上离线提取带零开销 Hadamard 方差均衡的轻量线性投影（单档仅 `~65–81 MB`，混合架构支持零梯度闭式直转，深层稠密与极限低比特支持冻结主干轻量校准），从第 1 个 Token 起就把全模型注意力 KV 合并进**唯一一份分区 Pre-RoPE 全局共享潜空间缓存**（1M 上下文仅占 **`1.15 GB`（20× INT4）或 `0.56 GB`（40× Extreme）**）——**不改原模型任何权重、零未压缩近期窗口缓冲（`W = 0`）、不做滑动窗口丢弃、100% 保留全部历史上下文**。
 
 <div align="center">
 <picture>
@@ -51,7 +51,7 @@
 本仓库同时提供两大主力生产推理后端与通用提取管线：
 
 - **支持双路径预填充、稀疏续写与原生 MTP 的 `vLLM 0.36+` 零侵入插件**：通过 `vllm.general_plugins` 标准入口自动接入原生 `vllm serve`，无需改源码或重新编译，集成在线 Softmax 冷预填充、**Sparse Union Gather** $O(1)$ 多轮续写预填充（256K 历史续写提速 `20.3×`）、矩阵吸收解码、自动前缀缓存与 `--mtp` 投机解码，通吃 NVIDIA Ampere、Ada、Hopper 与 Blackwell 显卡。
-- **原生 `llama.cpp / GGUF` 运行时（提供 CUDA 12.8 与跨厂商 Vulkan 免编译包）**：原生 `ggml` 单槽共享缓存集成（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)），在 GitHub Releases 直接提供 Windows 与 Linux **CUDA 12.8（`sm_70..120`，通吃 V100 与 RTX 20/30/40/50 系）** 和 **跨厂商 Vulkan（NVIDIA / AMD / Intel Arc）** 免编译可执行包；支持零参数内嵌 `.gguf`、`--solokv-caches` 外挂、`< 8 GB` 显存跑满 `256K`（`-ncmoe 40`）以及跨后端通用的 **DELOS 矩阵吸收解码**（注意力解码速度达原生多层基线的 `~99%`）。
+- **原生 `llama.cpp / GGUF` 运行时（提供 CUDA 12.8 与跨厂商 Vulkan 免编译包）**：原生 `ggml` 单槽共享缓存集成（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)），在 GitHub Releases 直接提供 Windows 与 Linux **CUDA 12.8（`sm_70..120`，通吃 V100 与 RTX 20/30/40/50 系）** 和 **跨厂商 Vulkan（NVIDIA / AMD / Intel Arc）** 免编译可执行包；支持零参数内嵌 `.gguf`、`--solokv-caches` 外挂、`< 8 GB` 显存跑满 `256K`（`-ncmoe 40`）以及跨后端通用的**矩阵吸收潜空间解码**（注意力解码速度达原生多层基线的 `~99%`）。
 - **通用离线共享 KV 提取（`solokv fit`）与随时无损复原**：1–5 分钟内即可从冻结权重提取并轻量校准 `5× BF16`、`10–12× FP8`、`20–24× INT4`、`40× Extreme` 四档 `.safetensors` / `.gguf` 投影；删掉外挂目录或设置 `SOLOKV_DISABLE=1` 即可一秒恢复原模型原始状态。
 - **PyTorch 与 Triton 参考运行时**：提供 `mount_solokv` 与 `SoloKVEngine` 接口，内置零 `s_buf` 临时显存的 Wave-Aligned Split-KV FlashDecode 与 $O(1)$ 峰值显存分窗续写预填充，便于新架构校准与二次开发。
 
@@ -59,10 +59,10 @@
 
 ## 最新动态
 
-- **[2027-01] SoloKV v0.4 · `llama.cpp` 矩阵吸收解码、`vLLM` 多轮续写 `20×` 加速与跨厂商 Vulkan 免编译包**：`llama.cpp` 正式落地 DELOS 矩阵吸收潜空间解码（`S <= 16`，兼容单步解码与 MTP 验证）+ 冷启动零开销直通 + 单次融合 GEMM（注意力解码与单微批冷预填充追平至**原生多层速度的 `~99%`**，零额外运行期 Scratch），新增 **Windows 与 Linux Vulkan 跨厂商免编译包**（N 卡 / A 卡 / Intel Arc 开箱即用）及多混合架构接线（`qwen4exp`、`qwen3next` 与混合 GQA）；`vLLM` 插件落地 Sparse Union Gather 将 256K 历史多轮续写提速 **`20.3×`**（恒定 ~13.6 ms $O(1)$ 响应）；Triton 解码核升级在线 Split-KV FlashDecode（彻底清零 `536 MB` `s_buf` 分数缓冲，INT4/Extreme 提速 `1.24×–1.63×`）。
+- **[2027-01] SoloKV v0.4 · `llama.cpp` 矩阵吸收解码、`vLLM` 多轮续写 `20×` 加速与跨厂商 Vulkan 免编译包**：`llama.cpp` 正式落地矩阵吸收潜空间解码（`S <= 16`，兼容单步解码与 MTP 验证）+ 冷启动零开销直通 + 单次融合 GEMM（注意力解码与单微批冷预填充追平至**原生多层速度的 `~99%`**，零额外运行期 Scratch），新增 **Windows 与 Linux Vulkan 跨厂商免编译包**（N 卡 / A 卡 / Intel Arc 开箱即用）及多混合架构接线（`qwen4exp`、`qwen3next` 与混合 GQA）；`vLLM` 插件落地 Sparse Union Gather 将 256K 历史多轮续写提速 **`20.3×`**（恒定 ~13.6 ms $O(1)$ 响应）；Triton 解码核升级在线 Split-KV FlashDecode（彻底清零 `536 MB` `s_buf` 分数缓冲，INT4/Extreme 提速 `1.24×–1.63×`）。
 - **[2027-01] SoloKV v0.3 · 新增 `Qwen3.8-Flash-Next`（125B-A5B）与原生 `llama.cpp / GGUF` 支持**：发布原生 `ggml / llama.cpp` 单槽共享缓存补丁（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)）、零 PyTorch 依赖的 `solokv export-gguf` / `solokv embed-gguf` 命令行工具、统一内存设备（`DGX Spark GB10`）预检支持，以及 `Qwen3.8-Flash-Next`（125B-A5B，12 层全局注意力合并为唯一共享槽：`8K–256K` 大海捞针 `100%`、`GSM8K 93.3%`、`HumanEval 96.9%`、`256K` 注意力 KV 由 `6,168 MiB` 压至 `313.2 MiB`）官方四档权重与原生模型。`Qwen4-35B-A3B` 嵌入式 GGUF 配合 `-ncmoe 40` 可在 **`7.63 GiB`（`< 8 GB`）显存内跑满 `256K` 上下文**。
 - **[2026-12] 首发官方原生模型 · Qwen4-35B-A3B**：同步发布独立跨层共享 KV 权重与 SoloKV 官方原生模型，接入 vLLM 0.36+ 双路径与 MTP 高速推理。在 RTX 30 / 40 / 50、A100、L4、H100 及 Blackwell 全系显卡上，将 1M 上下文 KV 显存从 20.00 GB 压至 **1.15 GB（20×）与 0.56 GB（40×）**，单张 24 GB 显卡直接解锁 256K+ 长上下文，单张 32 GB 显卡并发常驻 16 × 256K。
-- **[2026-12] 论文与通用库发布 · DELOS & SoloKV v0.2**：公开 DELOS 论文预印本，开源 `solokv fit` 冻结主干离线提取校准管线与标准 `vllm.general_plugins` 自动加载运行时。
+- **[2026-12] 预印本与通用库发布 · SoloKV v0.2**：公开 SoloKV 论文预印本，开源 `solokv fit` 冻结主干离线提取校准管线与标准 `vllm.general_plugins` 自动加载运行时。
 
 ---
 
@@ -210,7 +210,7 @@ SoloKV 将 `Qwen4-35B-A3B` 的全部 10 层注意力与 `Qwen3.8-Flash-Next`（`
 | `Qwen3.8-Flash-Next`（`125B`, `UD-IQ4_XS`）· 原生 12 层基线 | 2.93 | 86.7% | 95.3% | 100%（5/5） | 6,168.0 MiB |
 | **`Qwen3.8-Flash-Next`（`125B`）· `SoloKV-INT4`（24× 内嵌）** | **3.09** | **93.3%** | **96.9%** | **100%（10/10）** | **313.2 MiB（19.7×）** |
 
-配合 `v0.4` DELOS 矩阵吸收潜空间解码（`S <= 16`，只投影 16 个 Query 头而非重建 4,104 个历史 Key，投影计算量缩小 `256×`）与冷启动零开销直通，`llama.cpp` 注意力执行速度已追平至**原生多层基线的 `99.0%`（解码）与 `98.9%`（单微批冷预填充）**，且运行期额外计算缓冲为 `0.00 MiB`。
+配合 `v0.4` 矩阵吸收潜空间解码（`S <= 16`，只投影 16 个 Query 头而非重建 4,104 个历史 Key，投影计算量缩小 `256×`）与冷启动零开销直通，`llama.cpp` 注意力执行速度已追平至**原生多层基线的 `99.0%`（解码）与 `98.9%`（单微批冷预填充）**，且运行期额外计算缓冲为 `0.00 MiB`。
 
 <details>
 <summary><strong>展开查看底层存储布局与四档保真度明细</strong></summary>
@@ -237,7 +237,7 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 
 ### 官方原生运行时
 - **vLLM 0.36+（`vllm.general_plugins`）**：零源码侵入分页双路径预填充、$O(1)$ Sparse Union Gather 多轮续写加速、矩阵吸收解码、自动前缀缓存、显存/内存/统一内存（`DGX Spark GB10`）自动卸载规划及原生 MTP（支持 `RTX 30 / 40 / 50`、`A100`、`L4`、`H100` 及 Blackwell）。
-- **`llama.cpp` / GGUF（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)）**：原生 C++ / **CUDA 12.8 与跨厂商 Vulkan** 单槽共享缓存，提供 Windows/Linux 免编译发布包、跨后端通用 DELOS 矩阵吸收解码（`S <= 16`）、零参数内嵌 `.gguf`、`--solokv-caches` 外挂（`solokv export-gguf` / `solokv embed-gguf`）、`< 8 GB` 显存 `-ncmoe` 混合卸载跑满 `256K` 及 `SOLOKV_DISABLE=1` 即时基线切换。
+- **`llama.cpp` / GGUF（[`integrations/llama.cpp/`](integrations/llama.cpp/README.md)）**：原生 C++ / **CUDA 12.8 与跨厂商 Vulkan** 单槽共享缓存，提供 Windows/Linux 免编译发布包、跨后端通用矩阵吸收潜空间解码（`S <= 16`）、零参数内嵌 `.gguf`、`--solokv-caches` 外挂（`solokv export-gguf` / `solokv embed-gguf`）、`< 8 GB` 显存 `-ncmoe` 混合卸载跑满 `256K` 及 `SOLOKV_DISABLE=1` 即时基线切换。
 - **PyTorch & Triton（`SoloKVEngine` / `solokv fit`）**：跨架构参考推理运行时（零 `s_buf` Wave-Aligned Split-KV FlashDecode + $O(1)$ 峰值显存分窗续写）与冻结主干离线提取校准管线。
 
 ### 社区第三方引擎移植与硬件实测
@@ -246,6 +246,7 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 | :--- | :--- | :--- | :--- | :--- |
 | **Basalt**（`qwen4exp` Blackwell CUDA，社区实验移植） | Windows 11 · RTX 5080 16 GB + 64 GB 内存 | `Qwen4-35B-A3B` NVFP4 + `SoloKV-FP8` | **509K（512K）满上下文跑通** · 两轮密码召回全通过 · 进程工作集内存 **`28.58 GiB → 18.00 GiB`（直降 `10.59 GiB`）** | [@CarlosLiu-1](https://github.com/CarlosLiu-1) · [Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
 | **Radiance / Brilliance**（`qwen4exp` AMD ROCm/HIP） | Windows 11 · AMD RX 7900 XT 20 GB（`gfx1100`）与 R9700（`gfx1201`） | `Qwen4-35B-A3B` + `SoloKV-INT4`（原生支持全部四档） | **500K 上下文解码达 `114.8 tok/s`**（接近原生 4-bit KV 的 `122.4 tok/s`）· 5/5 `ctest` 通过 · 已由上游手工合入 RDNA 3 与 RDNA 4 分支（8K–512K 召回验证通过） | [@a935027590](https://github.com/a935027590) · [Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
+| **Strata**（`q4_lite` Ada CUDA，社区本地分支实测） | Windows 11 · RTX 4090 24 GB + 64 GB 内存 | `Qwen4-35B-A3B`（`q4_lite` + PLE + 视觉 + `DFlash2`）+ `SoloKV-INT4` | **512K 与 1M（`1,048,576`）满上下文跑通**（4 会话）· **405K 超长提示词解码 `71.9 tok/s`（512K）/ `60.7 tok/s`（1M）** · 密码召回 3/3、计数 200/200、视觉 3/3 全通过（剩余 `12.51 / 8.42 GiB` 显存供专家常驻） | [@kohaku505](https://github.com/kohaku505) · [Issue #6](https://github.com/Alexios-M/SoloKV/issues/6) |
 
 欢迎社区开发者通过 GitHub Issue 分享面向 `llama.cpp`、`SGLang`、`Basalt`、AMD ROCm/HIP 及 Apple Silicon 的第三方引擎适配与各显卡实测报告。
 
@@ -277,6 +278,7 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 | <a href="https://github.com/CarlosLiu-1"><img src="https://github.com/CarlosLiu-1.png?size=80" width="40" height="40" alt=""><br>CarlosLiu-1</a> | 完成 **Basalt**（`qwen4exp` Blackwell CUDA）SoloKV 社区实验集成，并在 Windows 11 + RTX 5080 16 GB 平台上分享了完整的 512K（`509K` Token）A/B 配对实测与内存占用报告（工作集内存 `28.58 → 18.00 GiB`）。[Issue #1](https://github.com/Alexios-M/SoloKV/issues/1) |
 | <a href="https://github.com/a935027590"><img src="https://github.com/a935027590.png?size=80" width="40" height="40" alt=""><br>a935027590</a> | 在 Windows 11 + AMD RX 7900 XT 20 GB（`gfx1100` ROCm/HIP）上完成 **Radiance / Brilliance** 四档（`BF16`、`FP8`、`INT4`、`Extreme`）完整移植，通过 5/5 黄金数值对拍与 30K/500K 长上下文召回测试（现已由上游 [Brilliance](https://github.com/adamczhang/Brilliance) 手工合入 RDNA 3 `gfx1100` 与 RDNA 4 `gfx1201` 分支）。[Issue #3](https://github.com/Alexios-M/SoloKV/issues/3) · [Brilliance PR #76](https://github.com/adamczhang/Brilliance/pull/76) |
 | <a href="https://github.com/chiparon"><img src="https://github.com/chiparon.png?size=80" width="40" height="40" alt=""><br>chiparon</a> | 在物理 **NVIDIA DGX Spark（`GB10`）** Linux `aarch64` 统一内存硬件上定位并反馈了 `nvidia-smi` 显存计数器返回 `[N/A]` 的预检问题，推动了 `solokv serve` 通用统一内存池预检规划支持。[PR #5](https://github.com/Alexios-M/SoloKV/pull/5) |
+| <a href="https://github.com/kohaku505"><img src="https://github.com/kohaku505.png?size=80" width="40" height="40" alt=""><br>kohaku505</a> | 在 Windows 11 + 单张 RTX 4090 24 GB 上完成 **Strata**（`q4_lite` + `DFlash2` 投机解码）SoloKV `INT4` 实验移植，打通 512K 与 1M 上下文档位并分享了 405K 超长上下文召回、计数与视觉全通过的完整性能实测（`60.7–71.9 tok/s`）。[Issue #6](https://github.com/Alexios-M/SoloKV/issues/6) |
 
 ---
 
@@ -285,14 +287,14 @@ SoloKV 将跨层共享 `.safetensors` 投影权重与具体推理引擎解耦，
 如果 SoloKV 对您的研究或工程应用有所帮助，欢迎引用我们的论文：
 
 ```bibtex
-@misc{ma2026delos,
-  title     = {DELOS: Depth-Independent KV Caching for Pretrained Language Models},
+@misc{ma2027solokv,
+  title     = {SoloKV: Depth-Independent KV Caching for Pretrained Language Models},
   author    = {Ma, Alexios},
-  month     = dec,
-  year      = {2026},
+  month     = jan,
+  year      = {2027},
   publisher = {Zenodo},
-  doi       = {10.5281/zenodo.25782297},
-  url       = {https://doi.org/10.5281/zenodo.25782297}
+  doi       = {10.5281/zenodo.25897010},
+  url       = {https://doi.org/10.5281/zenodo.25897010}
 }
 ```
 

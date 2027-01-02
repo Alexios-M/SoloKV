@@ -1,6 +1,6 @@
 # SoloKV Universal Porting & Model Adaptation Guide
 
-This specification defines the engine-agnostic contract for adapting new model architectures to **SoloKV (DELOS)** and integrating SoloKV shared-KV projections into external inference runtimes (C++, CUDA, ROCm/HIP, Metal/MLX, Rust, or Python).
+This specification defines the engine-agnostic contract for adapting new model architectures to **SoloKV** ([*SoloKV: Depth-Independent KV Caching for Pretrained Language Models*](https://doi.org/10.5281/zenodo.25897010)) and integrating SoloKV shared-KV projections into external inference runtimes (C++, CUDA, ROCm/HIP, Metal/MLX, Rust, or Python).
 
 For deterministic golden test vectors (`.safetensors`, `.gguf`, and `.npz` inputs/outputs) and automated numerical verification, use [`scripts/verify_reference.py`](../scripts/verify_reference.py).
 
@@ -96,3 +96,13 @@ If your engine's `k_pre` before RoPE uses interleaved pairs:
    - `D_k_rope_int = D_k_rope.reshape(L_fa, G, d_rot, r_dim)[:, :, idx, :].reshape(L_fa, G * d_rot, r_dim)`
 
 Because `idx` is an orthogonal permutation (`P^T P = I`), `E_k_rope_int @ k_int == E_k_rope @ k_neox` produces the identical latent `C_rope`, and `D_k_rope_int @ C_rope` reconstructs interleaved keys ready for the engine's native interleaved RoPE kernel at zero runtime cost.
+
+---
+
+## 5. Canonical CLI Naming, Direct Weight Loading & Attribution
+
+To keep checkpoints interoperable across engines and preserve clean provenance under Apache-2.0:
+
+1. **Direct container consumption**: Load unmodified `solokv_v2` `.safetensors` (`solokv_{bf16,fp8,int4,extreme}.safetensors`) or `.gguf` v3 (`solokv.*` metadata/tensors) directly at model load time rather than requiring proprietary repacked binary formats, so users can drop official `huggingface.co/solokv/*` or `solokv fit` outputs straight into any supporting engine.
+2. **Canonical flags & toggle**: Use `--solokv` / `--solokv-caches <path>` (or auto-discover `<model_dir>/solokv_caches/` and embedded `solokv.*` GGUF tensors) for enabling shared-KV execution, and honor `SOLOKV_DISABLE=1` to restore unmodified per-layer KV allocation for A/B benchmarking.
+3. **Attribution**: Retain the attribution notice in [`NOTICE`](../NOTICE) and cite *SoloKV: Depth-Independent KV Caching for Pretrained Language Models* (`DOI: 10.5281/zenodo.25897010`) in engine documentation or release notes when redistributing kernels, schemas, or calibrated projections.

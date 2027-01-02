@@ -1,5 +1,5 @@
-// SoloKV / DELOS: Depth-Independent KV Caching for Pretrained Language Models
-// Paper: Ma, Alexios (2026), DOI: 10.5281/zenodo.25782297
+// SoloKV: Depth-Independent KV Caching for Pretrained Language Models
+// Paper: Ma, Alexios (2027), DOI: 10.5281/zenodo.25897010
 // SPDX-License-Identifier: Apache-2.0
 #include "solokv-delos.h"
 
@@ -782,7 +782,7 @@ ggml_tensor * llm_solokv_build_attn(
         ggml_tensor * v_cur_f32 = solokv_cont(ctx0, solokv_to_type(ctx0, v_cur, GGML_TYPE_F32));
         ggml_tensor * k_cur_pad = ggml_pad(ctx0, ggml_reshape_2d(ctx0, k_cur_f32, hd * G, T), 0, 1, 0, 0);
 
-        // Path C: DELOS matrix-absorbed latent decode for S <= 16 (decode and MTP verify)
+        // Path C: SoloKV matrix-absorbed latent decode for S <= 16 (decode and MTP verify)
         if (st.inp->has_hist && T <= 16) {
             int64_t       n_cells  = 0;
             int64_t       n_slices = 0;

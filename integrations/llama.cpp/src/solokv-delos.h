@@ -1,5 +1,5 @@
-// SoloKV / DELOS: Depth-Independent KV Caching for Pretrained Language Models
-// Paper: Ma, Alexios (2026), DOI: 10.5281/zenodo.25782297
+// SoloKV: Depth-Independent KV Caching for Pretrained Language Models
+// Paper: Ma, Alexios (2027), DOI: 10.5281/zenodo.25897010
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "solokv"
 version = "0.4.0"
-description = "Official DELOS cross-layer shared KV caching library and inference runtime: one shared paged KV cache across attention layers for frozen pretrained LLMs."
+description = "Depth-independent cross-layer shared KV caching library and inference runtime: one shared paged KV cache across attention layers for frozen pretrained LLMs."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

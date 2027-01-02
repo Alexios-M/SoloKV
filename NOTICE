@@ -1,8 +1,8 @@
 SoloKV
-Copyright 2026 Alexios Ma and The SoloKV Contributors
+Copyright 2026-2027 Alexios Ma and The SoloKV Contributors
 
 This product includes open-source software, fused kernels, and calibrated
-cross-layer shared KV subspace weights (solokv_*.safetensors) developed for
-DELOS: Depth-Independent KV Caching for Pretrained Language Models
-(https://doi.org/10.5281/zenodo.25782297, https://github.com/Alexios-M/SoloKV,
+cross-layer shared KV subspace weights (solokv_*.safetensors, solokv_*.gguf)
+developed for SoloKV: Depth-Independent KV Caching for Pretrained Language Models
+(https://doi.org/10.5281/zenodo.25897010, https://github.com/Alexios-M/SoloKV,
 https://huggingface.co/solokv).

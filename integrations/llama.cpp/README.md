@@ -1,6 +1,6 @@
 # SoloKV Native `llama.cpp` / GGUF Integration
 
-This directory contains the native `ggml` / `llama.cpp` integration for **SoloKV (DELOS)** cross-layer shared KV caching. It merges all full-attention layers of supported hybrid models into a single shared physical KV cache buffer, reducing `256K`-context attention KV memory by `16x-24x` with zero modifications to base model weights.
+This directory contains the native `ggml` / `llama.cpp` integration for **SoloKV** depth-independent cross-layer shared KV caching. It merges all full-attention layers of supported hybrid models into a single shared physical KV cache buffer, reducing `256K`-context attention KV memory by `16x-24x` with zero modifications to base model weights.
 
 - **Verified upstream `llama.cpp` base commit**: `43f93ee8f1614e5d9b8af3ffa3be8af5c21d8100`
 - **Wired architectures**:
@@ -10,7 +10,7 @@ This directory contains the native `ggml` / `llama.cpp` integration for **SoloKV
 - **Backend-agnostic `ggml` execution**:
   - Cold-prefill zero-overhead native FlashAttention (`!has_hist`)
   - Pre-packed single-GEMM `e_kv_abs` and `d_knope_v` projections for continuation prefill
-  - True DELOS matrix-absorbed latent decode (`S <= 16`, decode and MTP verify) across CUDA, Vulkan, Metal, HIP, SYCL, and CPU
+  - Matrix-absorbed latent decode (`S <= 16`, decode and MTP verify) across CUDA, Vulkan, Metal, HIP, SYCL, and CPU
 - **Unified patch**: [`solokv-llama-cpp.patch`](solokv-llama-cpp.patch)
 - **Standalone reference sources**: [`src/solokv-delos.h`](src/solokv-delos.h), [`src/solokv-delos.cpp`](src/solokv-delos.cpp)
 
